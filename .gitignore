@@ -1,2 +1,35 @@
 PLAN.md
+
+PLAN(deprecated).md
+
 AGENTS.md
+
+# Local environment
+
+.venv/
+
+__pycache__/
+
+*.pyc
+
+.pytest_cache/
+
+.env
+
+# Data (downloaded by the user, never committed)
+
+data/
+
+# Flutter
+
+mobile/build/
+
+mobile/.dart_tool/
+
+mobile/.flutter-plugins
+
+mobile/.flutter-plugins-dependencies
+
+# IDE
+
+.idea/
