@@ -45,6 +45,23 @@ Also writes `reports/eda_summary.md`, `reports/feature_histograms.png`,
 `reports/genre_counts.png` and `reports/correlation_heatmap.png`. Generated artifacts are
 overwritten on every run.
 
+## Simulation (v0.2)
+
+```bash
+python ml/simulator.py
+```
+
+Requires the preprocessing outputs. Uses seed `42` and a fixed simulated date range, so
+re-running produces byte-identical files. Creates in `data/`:
+
+| File | Content |
+|---|---|
+| `sim_events.parquet` | 200 users, about 446k listening events (schema from PLAN §6) |
+| `sim_users.json` | hidden ground truth (persona, favorite genres/subgenres, targets) |
+| `demo_users.json` | 3 demo users with their full event history, for the app import feature |
+
+Also writes `reports/simulator_summary.md` with completion rates per time bucket and archetype.
+
 ## Tests
 
 ```bash
@@ -57,6 +74,7 @@ Tests live in `tests.py` at the repository root and do not require the dataset.
 
 ```
 ml/preprocess.py    cleaning + feature extraction
+ml/simulator.py     synthetic users and listening histories
 backend/main.py     FastAPI app (v0.6)
 mobile/             Flutter app (v0.7)
 tests.py            pytest suite
@@ -75,6 +93,17 @@ git checkout -b restore-v0.1 v0.1   # continue working from it
 Never rewrite history or force-push.
 
 ## Version notes
+
+### v0.2 - User simulator
+
+- `ml/simulator.py` generates 200 users with hidden personas, four time-of-day archetypes,
+  weekday/weekend session scheduling and per-bucket targets.
+- 446,391 events written to `data/sim_events.parquet`; hidden ground truth in
+  `data/sim_users.json`; three demo users exported to `data/demo_users.json`.
+- Completion rates clearly follow the archetypes (A: morning 0.53 / evening 0.40,
+  B: morning 0.42 / evening 0.53, C: steady, D: night peak).
+- Fixed seed and fixed date range; two runs produce identical SHA-256 hashes.
+- Tests cover the event schema, timestamp offsets, completion-ratio ranges and determinism.
 
 ### v0.1 - Project setup and data preprocessing
 
