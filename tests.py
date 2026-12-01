@@ -6,6 +6,7 @@ Run from the repository root with `pytest`.
 from __future__ import annotations
 
 import sys
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent / "ml"))
 
 import preprocess as pp
+import simulator as sim
 
 
 def make_frame(**overrides) -> pd.DataFrame:
@@ -163,3 +165,103 @@ def test_missing_and_invalid_rows_are_removed() -> None:
     cleaned = pp.remove_invalid_rows(pp.drop_missing_rows(frame))
 
     assert cleaned["track_id"].tolist() == ["a"]
+
+def make_catalog(track_count: int = 36) -> pd.DataFrame:
+    """Build a small synthetic catalog for fast simulator tests."""
+    genres = ["edm", "latin", "pop", "r&b", "rap", "rock"]
+    pairs = [(genre, f"{genre} sub {index}") for genre in genres for index in range(2)]
+    rng = np.random.default_rng(0)
+    rows = []
+    for index in range(track_count):
+        genre, subgenre = pairs[index % len(pairs)]
+        rows.append(
+            {
+                "track_id": f"track_{index:03d}",
+                "playlist_genre": genre,
+                "playlist_subgenre": subgenre,
+                "duration_ms": int(rng.integers(120_000, 300_000)),
+                "energy": float(rng.random()),
+                "valence": float(rng.random()),
+                "danceability": float(rng.random()),
+                "acousticness": float(rng.random()),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def tiny_simulation():
+    """Run a two-user, three-day simulation on the synthetic catalog."""
+    return sim.simulate(
+        make_catalog(),
+        n_users=2,
+        seed=42,
+        days_range=(3, 3),
+        listens_range=(6, 8),
+        sessions_range=(1, 2),
+        start_date=date(2026, 9, 1),
+    )
+
+
+def test_hour_bucket_boundaries() -> None:
+    expected = {
+        0: "night",
+        4: "night",
+        5: "morning",
+        11: "morning",
+        12: "afternoon",
+        16: "afternoon",
+        17: "evening",
+        21: "evening",
+        22: "night",
+        23: "night",
+    }
+    for hour, bucket in expected.items():
+        assert sim.hour_bucket(hour) == bucket
+
+
+def test_simulator_event_schema() -> None:
+    events, users = tiny_simulation()
+
+    assert list(events.columns) == sim.EVENT_COLUMNS
+    assert len(events) > 0
+    assert events["event_id"].is_unique
+    assert events["user_id"].isin([user.user_id for user in users]).all()
+    assert set(events["action"]) <= {"play", "skip", "like", "dislike", "replay"}
+    assert set(events["source"]) <= set(sim.SOURCE_NAMES)
+    assert events.isna().sum().sum() == 0
+
+    started = pd.to_datetime(events["started_at"])
+    assert started.dt.tz is not None
+    assert events["started_at"].str.endswith("+03:00").all()
+    assert events["listened_ms"].between(0, events["duration_ms"]).all()
+    assert events["completion_ratio"].between(0.0, 1.0).all()
+    assert np.allclose(
+        events["completion_ratio"],
+        events["listened_ms"] / events["duration_ms"],
+        atol=1e-9,
+    )
+
+
+def test_simulator_completion_ratio_ranges() -> None:
+    events, _ = tiny_simulation()
+    skipped = events[events["action"].isin(["skip", "dislike"])]
+
+    assert skipped["completion_ratio"].between(0.0, 1.0).all()
+    assert (
+        skipped["listened_ms"].between(1000, 5000)
+        | skipped["completion_ratio"].between(0.1, 0.7)
+    ).all()
+    early = skipped[skipped["listened_ms"].between(1000, 5000)]
+    assert early["listened_ms"].between(1000, 5000).all()
+    completed = events[events["completion_ratio"] >= 0.8]
+    assert completed["completion_ratio"].between(0.8, 1.0).all()
+
+
+def test_simulator_is_deterministic() -> None:
+    first, first_users = tiny_simulation()
+    second, second_users = tiny_simulation()
+
+    pd.testing.assert_frame_equal(first, second)
+    assert [user.to_dict() for user in first_users] == [
+        user.to_dict() for user in second_users
+    ]
