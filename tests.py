@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "ml"))
 
 import evaluate as ev
 import preprocess as pp
+import recommender as rec
 import simulator as sim
 
 
@@ -379,3 +380,118 @@ def test_popularity_candidates_skip_excluded_tracks() -> None:
     assert ev.top_popular(order, 2, {"b"}) == ["a", "c"]
     assert ev.top_popular(order, 10, {"a", "d"}) == ["b", "c"]
 
+
+
+def test_event_weights_apply_signal_and_half_life() -> None:
+    now = pd.Timestamp("2026-10-01T12:00:00+03:00")
+    events = pd.DataFrame(
+        {
+            "track_id": ["a", "b", "c", "d", "e"],
+            "started_at": [
+                now - pd.Timedelta(days=30),
+                now - pd.Timedelta(days=10),
+                now,
+                now,
+                now,
+            ],
+            "action": ["like", "skip", "play", "dislike", "skip"],
+            "completion_ratio": [1.0, 0.5, 0.9, 0.01, 0.02],
+            "listened_ms": [200_000, 100_000, 200_000, 3_000, 3_000],
+        }
+    )
+
+    weights = rec.event_weights(events, now, bucket="afternoon")
+
+    assert np.allclose(weights, [1.0, -0.15, 1.0, -2.0, -1.0])
+
+
+def test_early_skip_only_counts_in_its_time_bucket() -> None:
+    morning = pd.Timestamp("2026-10-01T06:00:00+03:00")
+    evening = pd.Timestamp("2026-10-01T20:00:00+03:00")
+    events = pd.DataFrame(
+        {
+            "track_id": ["a", "b"],
+            "started_at": [morning, evening],
+            "action": ["skip", "skip"],
+            "completion_ratio": [0.02, 0.02],
+            "listened_ms": [3_000, 3_000],
+        }
+    )
+    now = pd.Timestamp("2026-10-02T12:00:00+03:00")
+
+    morning_weights = rec.event_weights(events, now, bucket="morning")
+    evening_weights = rec.event_weights(events, now, bucket="evening")
+
+    assert morning_weights[0] < 0 and morning_weights[1] == 0.0
+    assert evening_weights[0] == 0.0 and evening_weights[1] < 0
+
+
+def test_taste_vector_subtracts_negative_events() -> None:
+    vectors = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    track_index = {"a": 0, "b": 1}
+    now = pd.Timestamp("2026-10-01T12:00:00+03:00")
+    events = pd.DataFrame(
+        {
+            "track_id": ["a", "b"],
+            "started_at": [now - pd.Timedelta(days=30), now],
+            "action": ["play", "skip"],
+            "completion_ratio": [0.9, 0.5],
+            "listened_ms": [200_000, 100_000],
+        }
+    )
+
+    vector = rec.taste_vector(events, vectors, track_index, now, bucket="afternoon")
+
+    expected = np.array([0.5, -0.3])
+    expected = expected / np.linalg.norm(expected)
+    assert np.allclose(vector, expected)
+    assert np.isclose(np.linalg.norm(vector), 1.0)
+
+
+def test_profile_count_follows_event_thresholds() -> None:
+    assert rec.profile_count(9) == 1
+    assert rec.profile_count(10) == 2
+    assert rec.profile_count(29) == 2
+    assert rec.profile_count(30) == 3
+
+
+def test_exclusions_cover_recent_plays_and_dislikes() -> None:
+    now = pd.Timestamp("2026-10-01T12:00:00+03:00")
+    events = pd.DataFrame(
+        {
+            "track_id": ["a", "b", "c", "d", "e", "f"],
+            "started_at": [
+                now - pd.Timedelta(hours=1),
+                now - pd.Timedelta(hours=25),
+                now - pd.Timedelta(days=10),
+                now - pd.Timedelta(days=31),
+                now + pd.Timedelta(hours=1),
+                now - pd.Timedelta(hours=2),
+            ],
+            "action": ["play", "play", "dislike", "dislike", "play", "play"],
+        }
+    )
+
+    excluded = rec.excluded_tracks(events, now)
+
+    assert excluded == {"a", "c", "f"}
+
+
+def test_candidate_selection_deduplicates_and_excludes() -> None:
+    vectors = np.array(
+        [
+            [1.0, 0.0],
+            [0.9, 0.1],
+            [0.1, 0.9],
+            [0.0, 1.0],
+            [0.7, 0.7],
+        ],
+        dtype=np.float64,
+    )
+    profiles = np.array([[1.0, 0.0], [0.0, 1.0]])
+
+    selected = rec.select_candidate_rows(
+        profiles, vectors, excluded_rows={0}, per_profile=2
+    )
+
+    assert selected == [1, 4, 3, 2]
