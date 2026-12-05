@@ -62,6 +62,21 @@ re-running produces byte-identical files. Creates in `data/`:
 
 Also writes `reports/simulator_summary.md` with completion rates per time bucket and archetype.
 
+## Evaluation (v0.3)
+
+```bash
+python ml/evaluate.py
+```
+
+Requires the preprocessing and simulator outputs. Uses seed `42` and writes
+`reports/eval_v0.3.json` and `reports/eval_v0.3.md`.
+
+Protocol: per user, the first 80% of active calendar days are training data and the last
+20% are test data (never a random split). For every test day and time bucket, one query is
+made at the bucket start; relevant tracks are the distinct tracks completed in that bucket.
+Only events strictly before the query are used. The v0.3 report covers two baselines:
+uniform random and popularity.
+
 ## Tests
 
 ```bash
@@ -75,6 +90,7 @@ Tests live in `tests.py` at the repository root and do not require the dataset.
 ```
 ml/preprocess.py    cleaning + feature extraction
 ml/simulator.py     synthetic users and listening histories
+ml/evaluate.py      time split, ranking metrics and baselines (v0.3)
 backend/main.py     FastAPI app (v0.6)
 mobile/             Flutter app (v0.7)
 tests.py            pytest suite
@@ -93,6 +109,17 @@ git checkout -b restore-v0.1 v0.1   # continue working from it
 Never rewrite history or force-push.
 
 ## Version notes
+
+### v0.3 - Evaluation framework and baselines
+
+- `ml/evaluate.py`: per-user time split by calendar day (80/20, never random), time-bucket
+  query construction, Recall@K, NDCG@K and ROC-AUC helpers.
+- Random and popularity baselines evaluated on 50 sampled users (seed `42`), 1,559 queries.
+- Report in `reports/eval_v0.3.md` and `reports/eval_v0.3.json`. Recall@20 / NDCG@20:
+  random 0.0006 / 0.0004, popularity 0.0011 / 0.0006. Both are close to zero, as expected
+  for a 26k-track catalog and a simulator that does not use popularity.
+- Tests cover hand-computed metric values, the day-based split and the
+  history-before-query rule that prevents leakage.
 
 ### v0.2 - User simulator
 
