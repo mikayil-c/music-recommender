@@ -16,7 +16,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from common import BUCKET_ORDER, hour_bucket
+try:
+    from .common import BUCKET_ORDER, hour_bucket
+except ImportError:  # running as a plain script, e.g. `python ml/simulator.py`
+    from common import BUCKET_ORDER, hour_bucket
 
 RANDOM_SEED = 42
 N_USERS = 200

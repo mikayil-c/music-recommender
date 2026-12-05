@@ -15,7 +15,10 @@ import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
 
-import common
+try:
+    from . import common
+except ImportError:  # running as a plain script, e.g. `python ml/recommender.py`
+    import common
 
 RANDOM_SEED = 42
 POSITIVE_HALF_LIFE_DAYS = 30.0

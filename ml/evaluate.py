@@ -15,8 +15,12 @@ from typing import Iterable, Sequence
 import numpy as np
 import pandas as pd
 
-import common
-import recommender as rec
+try:
+    from . import common
+    from . import recommender as rec
+except ImportError:  # running as a plain script, e.g. `python ml/evaluate.py`
+    import common
+    import recommender as rec
 
 RANDOM_SEED = 42
 N_EVAL_USERS = 50
