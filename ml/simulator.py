@@ -11,6 +11,7 @@ import json
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -119,55 +120,16 @@ SUMMARY_FILE = REPORTS_DIR / "simulator_summary.md"
 
 LOCAL_TZ = timezone(timedelta(hours=LOCAL_TZ_OFFSET_HOURS))
 
-
-class Catalog:
-    """Column-oriented view of the track catalog used by the simulator."""
-
-    def __init__(self, tracks: pd.DataFrame) -> None:
-        required = {
-            "track_id",
-            "playlist_genre",
-            "playlist_subgenre",
-            "duration_ms",
-            "energy",
-            "valence",
-            "danceability",
-            "acousticness",
-        }
-        missing = required.difference(tracks.columns)
-        if missing:
-            raise ValueError(f"Track catalog is missing columns: {sorted(missing)}")
-        if len(tracks) == 0:
-            raise ValueError("Track catalog is empty")
-
-        self.track_ids = tracks["track_id"].to_numpy()
-        self.genres = sorted(tracks["playlist_genre"].unique().tolist())
-        self.subgenres = sorted(tracks["playlist_subgenre"].unique().tolist())
-        self.genre_index = {genre: index for index, genre in enumerate(self.genres)}
-        self.subgenre_index = {
-            subgenre: index for index, subgenre in enumerate(self.subgenres)
-        }
-        self.genre_code = (
-            tracks["playlist_genre"].map(self.genre_index).to_numpy(dtype=np.int64)
-        )
-        self.subgenre_code = (
-            tracks["playlist_subgenre"].map(self.subgenre_index).to_numpy(dtype=np.int64)
-        )
-        self.subgenre_genre = (
-            tracks.drop_duplicates("playlist_subgenre")
-            .set_index("playlist_subgenre")["playlist_genre"]
-            .to_dict()
-        )
-        self.duration_ms = tracks["duration_ms"].to_numpy(dtype=np.int64)
-        self.features = np.column_stack(
-            [
-                tracks["energy"].to_numpy(dtype=np.float64),
-                tracks["valence"].to_numpy(dtype=np.float64),
-                tracks["danceability"].to_numpy(dtype=np.float64),
-                tracks["acousticness"].to_numpy(dtype=np.float64),
-            ]
-        )
-        self.size = len(tracks)
+TRACK_COLUMNS = [
+    "track_id",
+    "playlist_genre",
+    "playlist_subgenre",
+    "duration_ms",
+    "energy",
+    "valence",
+    "danceability",
+    "acousticness",
+]
 
 
 @dataclass
@@ -215,21 +177,40 @@ class SimUser:
         }
 
 
-class SimulationState:
-    """Mutable bookkeeping shared across one simulation run."""
+def prepare_catalog(tracks: pd.DataFrame) -> dict[str, Any]:
+    """Turn the track table into the numpy arrays the simulator needs."""
+    missing = set(TRACK_COLUMNS).difference(tracks.columns)
+    if missing:
+        raise ValueError(f"Track catalog is missing columns: {sorted(missing)}")
+    if len(tracks) == 0:
+        raise ValueError("Track catalog is empty")
 
-    def __init__(self) -> None:
-        self.rows: list[tuple] = []
-        self.counter = 0
-        self.history: dict[int, list[datetime]] = {}
-        self.last_played: dict[int, datetime] = {}
-        self.skip_times: dict[int, datetime] = {}
-
-    def reset_user(self) -> None:
-        """Drop per-user listening history before simulating the next user."""
-        self.history.clear()
-        self.last_played.clear()
-        self.skip_times.clear()
+    genres = sorted(tracks["playlist_genre"].unique().tolist())
+    subgenres = sorted(tracks["playlist_subgenre"].unique().tolist())
+    genre_index = {genre: index for index, genre in enumerate(genres)}
+    subgenre_index = {subgenre: index for index, subgenre in enumerate(subgenres)}
+    return {
+        "track_ids": tracks["track_id"].to_numpy(),
+        "genres": genres,
+        "subgenres": subgenres,
+        "genre_code": tracks["playlist_genre"].map(genre_index).to_numpy(dtype=np.int64),
+        "subgenre_code": tracks["playlist_subgenre"]
+        .map(subgenre_index)
+        .to_numpy(dtype=np.int64),
+        "subgenre_genre": tracks.drop_duplicates("playlist_subgenre")
+        .set_index("playlist_subgenre")["playlist_genre"]
+        .to_dict(),
+        "duration_ms": tracks["duration_ms"].to_numpy(dtype=np.int64),
+        "features": np.column_stack(
+            [
+                tracks["energy"].to_numpy(dtype=np.float64),
+                tracks["valence"].to_numpy(dtype=np.float64),
+                tracks["danceability"].to_numpy(dtype=np.float64),
+                tracks["acousticness"].to_numpy(dtype=np.float64),
+            ]
+        ),
+        "size": len(tracks),
+    }
 
 
 def hour_bucket(hour: int) -> str:
@@ -240,13 +221,54 @@ def hour_bucket(hour: int) -> str:
     raise ValueError(f"Invalid hour: {hour}")
 
 
-def randint_inclusive(rng: np.random.Generator, bounds: tuple[int, int]) -> int:
-    """Draw an integer from an inclusive range."""
-    return int(rng.integers(bounds[0], bounds[1] + 1))
+def build_user(
+    rng: np.random.Generator,
+    catalog: dict[str, Any],
+    user_index: int,
+    days_range: tuple[int, int],
+) -> SimUser:
+    """Sample the persona, time-of-day targets, and activity pattern of one user."""
+    archetype = ARCHETYPE_ORDER[int(rng.integers(len(ARCHETYPE_ORDER)))]
 
+    favorite_count = min(
+        int(rng.integers(FAVORITE_GENRE_COUNT[0], FAVORITE_GENRE_COUNT[1] + 1)),
+        len(catalog["genres"]),
+    )
+    favorite_ids = rng.choice(len(catalog["genres"]), size=favorite_count, replace=False)
+    favorite_genres = [catalog["genres"][int(index)] for index in favorite_ids]
+    weights = rng.dirichlet(np.ones(favorite_count))
+    genre_weight_vector = np.full(
+        len(catalog["genres"]), OTHER_GENRE_AFFINITY, dtype=np.float64
+    )
+    genre_weight_vector[favorite_ids] = weights
+    genre_weights = {
+        genre: float(genre_weight_vector[index])
+        for index, genre in enumerate(catalog["genres"])
+    }
 
-def build_targets(rng: np.random.Generator, archetype: str) -> dict[str, np.ndarray]:
-    """Derive per-bucket (energy, valence, danceability, acousticness) targets."""
+    candidate_subgenres = [
+        index
+        for index, subgenre in enumerate(catalog["subgenres"])
+        if catalog["subgenre_genre"].get(subgenre) in favorite_genres
+    ]
+    subgenre_count = min(
+        int(rng.integers(FAVORITE_SUBGENRE_COUNT[0], FAVORITE_SUBGENRE_COUNT[1] + 1)),
+        len(candidate_subgenres),
+    )
+    favorite_sub_ids = rng.choice(candidate_subgenres, size=subgenre_count, replace=False)
+    favorite_subgenres = [catalog["subgenres"][int(index)] for index in favorite_sub_ids]
+    favorite_sub_mask = np.zeros(len(catalog["subgenres"]), dtype=bool)
+    favorite_sub_mask[favorite_sub_ids] = True
+
+    slot_alpha = np.array(
+        [ARCHETYPE_SLOT_WEIGHTS[archetype][slot] for slot in SLOT_ORDER]
+    )
+    slot_probabilities = rng.dirichlet(slot_alpha)
+    slot_weights = {
+        slot: float(slot_probabilities[index])
+        for index, slot in enumerate(SLOT_ORDER)
+    }
+
     targets = {}
     for bucket in BUCKET_ORDER:
         energy = np.clip(
@@ -268,54 +290,6 @@ def build_targets(rng: np.random.Generator, archetype: str) -> dict[str, np.ndar
         targets[bucket] = np.array(
             [energy, valence, danceability, acousticness], dtype=np.float64
         )
-    return targets
-
-
-def build_user(
-    rng: np.random.Generator,
-    catalog: Catalog,
-    user_index: int,
-    days_range: tuple[int, int],
-) -> SimUser:
-    """Sample the persona, time-of-day targets, and activity pattern of one user."""
-    archetype = ARCHETYPE_ORDER[int(rng.integers(len(ARCHETYPE_ORDER)))]
-
-    favorite_count = min(
-        randint_inclusive(rng, FAVORITE_GENRE_COUNT), len(catalog.genres)
-    )
-    favorite_ids = rng.choice(len(catalog.genres), size=favorite_count, replace=False)
-    favorite_genres = [catalog.genres[int(index)] for index in favorite_ids]
-    weights = rng.dirichlet(np.ones(favorite_count))
-    genre_weight_vector = np.full(
-        len(catalog.genres), OTHER_GENRE_AFFINITY, dtype=np.float64
-    )
-    genre_weight_vector[favorite_ids] = weights
-    genre_weights = {
-        genre: float(genre_weight_vector[index])
-        for index, genre in enumerate(catalog.genres)
-    }
-
-    candidate_subgenres = [
-        index
-        for index, subgenre in enumerate(catalog.subgenres)
-        if catalog.subgenre_genre.get(subgenre) in favorite_genres
-    ]
-    subgenre_count = min(
-        randint_inclusive(rng, FAVORITE_SUBGENRE_COUNT), len(candidate_subgenres)
-    )
-    favorite_sub_ids = rng.choice(candidate_subgenres, size=subgenre_count, replace=False)
-    favorite_subgenres = [catalog.subgenres[int(index)] for index in favorite_sub_ids]
-    favorite_sub_mask = np.zeros(len(catalog.subgenres), dtype=bool)
-    favorite_sub_mask[favorite_sub_ids] = True
-
-    slot_alpha = np.array(
-        [ARCHETYPE_SLOT_WEIGHTS[archetype][slot] for slot in SLOT_ORDER]
-    )
-    slot_probabilities = rng.dirichlet(slot_alpha)
-    slot_weights = {
-        slot: float(slot_probabilities[index])
-        for index, slot in enumerate(SLOT_ORDER)
-    }
 
     return SimUser(
         user_id=f"user_{user_index:03d}",
@@ -323,8 +297,8 @@ def build_user(
         favorite_genres=sorted(favorite_genres),
         genre_weights=genre_weights,
         favorite_subgenres=sorted(favorite_subgenres),
-        targets=build_targets(rng, archetype),
-        days=randint_inclusive(rng, days_range),
+        targets=targets,
+        days=int(rng.integers(days_range[0], days_range[1] + 1)),
         slot_weights=slot_weights,
         genre_weight_vector=genre_weight_vector,
         favorite_sub_mask=favorite_sub_mask,
@@ -332,140 +306,56 @@ def build_user(
 
 
 def compute_affinity(
-    catalog: Catalog,
+    catalog: dict[str, Any],
     subset: np.ndarray,
     target: np.ndarray,
     user: SimUser,
 ) -> np.ndarray:
     """Genre affinity and target-feature similarity for the given track subset."""
     genre_affinity = np.where(
-        user.favorite_sub_mask[catalog.subgenre_code[subset]],
+        user.favorite_sub_mask[catalog["subgenre_code"][subset]],
         FAVORITE_SUBGENRE_AFFINITY,
-        user.genre_weight_vector[catalog.genre_code[subset]],
+        user.genre_weight_vector[catalog["genre_code"][subset]],
     )
-    distances = np.sum((catalog.features[subset] - target) ** 2, axis=1)
+    distances = np.sum((catalog["features"][subset] - target) ** 2, axis=1)
     sound_affinity = np.exp(-distances / (2.0 * AFFINITY_SOUND_SIGMA**2))
     return 0.5 * genre_affinity + 0.5 * sound_affinity
 
 
-def completion_probability(
-    rng: np.random.Generator,
-    affinity: float,
-    track_index: int,
-    now: datetime,
-    state: SimulationState,
-) -> float:
-    """Probability that the user completes the track in the current context."""
-    probability = (
-        BASE_COMPLETION
-        + AFFINITY_COMPLETION_WEIGHT * affinity
-        + float(rng.normal(0.0, COMPLETION_NOISE_SIGMA))
-    )
-    probability = float(np.clip(probability, *COMPLETION_RANGE))
-
-    fatigue_window = timedelta(days=FATIGUE_WINDOW_DAYS)
-    recent_plays = sum(
-        1
-        for played_at in state.history.get(track_index, [])
-        if now - played_at <= fatigue_window
-    )
-    probability = max(0.0, probability - FATIGUE_PENALTY * recent_plays)
-
-    last_played = state.last_played.get(track_index)
-    if last_played is None or now - last_played > timedelta(days=FRESHNESS_WINDOW_DAYS):
-        probability += FRESHNESS_BONUS
-
-    return float(np.clip(probability, *COMPLETION_RANGE))
-
-
-def sample_outcome(
-    rng: np.random.Generator,
-    completed: bool,
-    affinity: float,
-    duration_ms: int,
-) -> tuple[str, int]:
-    """Choose an action and the listened duration for one play."""
-    if completed:
-        ratio = float(rng.uniform(*COMPLETED_RATIO_RANGE))
-        listened_ms = int(round(ratio * duration_ms))
-        if affinity > LIKE_AFFINITY_THRESHOLD and rng.random() < LIKE_CHANCE:
-            return "like", listened_ms
-        return "play", listened_ms
-
-    if rng.random() < EARLY_SKIP_SHARE:
-        listened_ms = int(round(rng.uniform(EARLY_SKIP_MS[0], EARLY_SKIP_MS[1])))
-        if affinity < DISLIKE_AFFINITY_THRESHOLD and rng.random() < DISLIKE_CHANCE:
-            return "dislike", listened_ms
-        return "skip", listened_ms
-
-    ratio = float(rng.uniform(*LATE_SKIP_RATIO_RANGE))
-    return "skip", int(round(ratio * duration_ms))
-
-
 def pick_track(
     rng: np.random.Generator,
-    catalog: Catalog,
+    catalog: dict[str, Any],
     user: SimUser,
     target: np.ndarray,
-    state: SimulationState,
+    skip_times: dict[int, datetime],
     now: datetime,
 ) -> int:
     """Sample the next track: surprise, random exploration, or weighted affinity."""
     if rng.random() < SURPRISE_SHARE:
         cutoff = now - timedelta(days=SURPRISE_MIN_AGE_DAYS)
         skipped_long_ago = [
-            track for track, skipped_at in state.skip_times.items() if skipped_at <= cutoff
+            track for track, skipped_at in skip_times.items() if skipped_at <= cutoff
         ]
         if skipped_long_ago:
             return skipped_long_ago[int(rng.integers(len(skipped_long_ago)))]
 
     if rng.random() < RANDOM_TRACK_SHARE:
-        return int(rng.integers(catalog.size))
+        return int(rng.integers(catalog["size"]))
 
-    pool_size = min(CANDIDATE_POOL_SIZE, catalog.size)
-    subset = rng.choice(catalog.size, size=pool_size, replace=False)
-    affinity = compute_affinity(catalog, subset, target, user)
-    scores = affinity / SOFTMAX_TEMPERATURE
+    pool_size = min(CANDIDATE_POOL_SIZE, catalog["size"])
+    subset = rng.choice(catalog["size"], size=pool_size, replace=False)
+    scores = compute_affinity(catalog, subset, target, user) / SOFTMAX_TEMPERATURE
     scores -= scores.max()
     weights = np.exp(scores)
     weights /= weights.sum()
     return int(rng.choice(subset, p=weights))
 
 
-def append_event(
-    state: SimulationState,
-    user: SimUser,
-    track_id: str,
-    started_at: datetime,
-    listened_ms: int,
-    duration_ms: int,
-    action: str,
-    source: str,
-    session_id: str,
-) -> None:
-    """Append one event row in the project schema."""
-    state.counter += 1
-    state.rows.append(
-        (
-            f"ev_{state.counter:07d}",
-            user.user_id,
-            track_id,
-            started_at.replace(microsecond=0).isoformat(),
-            listened_ms,
-            duration_ms,
-            listened_ms / duration_ms,
-            action,
-            source,
-            session_id,
-        )
-    )
-
-
 def simulate_session(
     rng: np.random.Generator,
-    catalog: Catalog,
+    catalog: dict[str, Any],
     user: SimUser,
-    state: SimulationState,
+    state: dict[str, Any],
     session_id: str,
     session_start: datetime,
     n_listens: int,
@@ -476,34 +366,75 @@ def simulate_session(
 
     for _ in range(n_listens):
         target = user.targets[hour_bucket(current.hour)]
-        track_index = pick_track(rng, catalog, user, target, state, current)
-        duration_ms = int(catalog.duration_ms[track_index])
-        affinity = float(
-            compute_affinity(
-                catalog, np.array([track_index]), target, user
-            )[0]
+        track_index = pick_track(
+            rng, catalog, user, target, state["skip_times"], current
         )
-        probability = completion_probability(rng, affinity, track_index, current, state)
+        track_id = str(catalog["track_ids"][track_index])
+        duration_ms = int(catalog["duration_ms"][track_index])
+        affinity = float(
+            compute_affinity(catalog, np.array([track_index]), target, user)[0]
+        )
+
+        probability = (
+            BASE_COMPLETION
+            + AFFINITY_COMPLETION_WEIGHT * affinity
+            + float(rng.normal(0.0, COMPLETION_NOISE_SIGMA))
+        )
+        probability = float(np.clip(probability, *COMPLETION_RANGE))
+        recent_plays = sum(
+            1
+            for played_at in state["history"].get(track_index, [])
+            if current - played_at <= timedelta(days=FATIGUE_WINDOW_DAYS)
+        )
+        probability = max(0.0, probability - FATIGUE_PENALTY * recent_plays)
+        last_played = state["last_played"].get(track_index)
+        if last_played is None or current - last_played > timedelta(
+            days=FRESHNESS_WINDOW_DAYS
+        ):
+            probability += FRESHNESS_BONUS
+        probability = float(np.clip(probability, *COMPLETION_RANGE))
         completed = bool(rng.random() < probability)
-        action, listened_ms = sample_outcome(rng, completed, affinity, duration_ms)
+
+        if completed:
+            ratio = float(rng.uniform(*COMPLETED_RATIO_RANGE))
+            listened_ms = int(round(ratio * duration_ms))
+            if affinity > LIKE_AFFINITY_THRESHOLD and rng.random() < LIKE_CHANCE:
+                action = "like"
+            else:
+                action = "play"
+        elif rng.random() < EARLY_SKIP_SHARE:
+            listened_ms = int(round(rng.uniform(EARLY_SKIP_MS[0], EARLY_SKIP_MS[1])))
+            if affinity < DISLIKE_AFFINITY_THRESHOLD and rng.random() < DISLIKE_CHANCE:
+                action = "dislike"
+            else:
+                action = "skip"
+        else:
+            ratio = float(rng.uniform(*LATE_SKIP_RATIO_RANGE))
+            listened_ms = int(round(ratio * duration_ms))
+            action = "skip"
+
         listened_ms = min(listened_ms, duration_ms)
         source = str(rng.choice(SOURCE_NAMES, p=SOURCE_PROBABILITIES))
 
-        append_event(
-            state,
-            user,
-            str(catalog.track_ids[track_index]),
-            current,
-            listened_ms,
-            duration_ms,
-            action,
-            source,
-            session_id,
+        state["counter"] += 1
+        state["rows"].append(
+            (
+                f"ev_{state['counter']:07d}",
+                user.user_id,
+                track_id,
+                current.replace(microsecond=0).isoformat(),
+                listened_ms,
+                duration_ms,
+                listened_ms / duration_ms,
+                action,
+                source,
+                session_id,
+            )
         )
-        state.history.setdefault(track_index, []).append(current)
-        state.last_played[track_index] = current
+        state["history"].setdefault(track_index, []).append(current)
+        state["last_played"][track_index] = current
         if action == "skip":
-            state.skip_times[track_index] = current
+            state["skip_times"][track_index] = current
 
         current = current + timedelta(milliseconds=listened_ms) + gap
 
@@ -514,19 +445,23 @@ def simulate_session(
         ):
             replay_ratio = float(rng.uniform(*COMPLETED_RATIO_RANGE))
             replay_listened = int(round(replay_ratio * duration_ms))
-            append_event(
-                state,
-                user,
-                str(catalog.track_ids[track_index]),
-                current,
-                replay_listened,
-                duration_ms,
-                "replay",
-                source,
-                session_id,
+            state["counter"] += 1
+            state["rows"].append(
+                (
+                    f"ev_{state['counter']:07d}",
+                    user.user_id,
+                    track_id,
+                    current.replace(microsecond=0).isoformat(),
+                    replay_listened,
+                    duration_ms,
+                    replay_listened / duration_ms,
+                    "replay",
+                    source,
+                    session_id,
+                )
             )
-            state.history.setdefault(track_index, []).append(current)
-            state.last_played[track_index] = current
+            state["history"].setdefault(track_index, []).append(current)
+            state["last_played"][track_index] = current
             current = current + timedelta(milliseconds=replay_listened) + gap
 
     return current
@@ -534,31 +469,31 @@ def simulate_session(
 
 def simulate_user(
     rng: np.random.Generator,
-    catalog: Catalog,
+    catalog: dict[str, Any],
     user: SimUser,
-    state: SimulationState,
+    state: dict[str, Any],
     start_date: date,
     listens_range: tuple[int, int],
     sessions_range: tuple[int, int],
 ) -> None:
     """Generate every listening day of one user."""
     previous_end: datetime | None = None
-    event_start = len(state.rows)
+    event_start = len(state["rows"])
 
     for day_offset in range(user.days):
         day = start_date + timedelta(days=day_offset)
         is_weekend = day.weekday() >= 5
-        n_sessions = randint_inclusive(rng, sessions_range)
-        n_listens = randint_inclusive(rng, listens_range)
+        n_sessions = int(rng.integers(sessions_range[0], sessions_range[1] + 1))
+        n_listens = int(rng.integers(listens_range[0], listens_range[1] + 1))
         n_sessions = min(n_sessions, n_listens)
 
-        slot_ids = rng.choice(len(SLOT_ORDER), size=n_sessions, p=list(user.slot_weights.values()))
+        slot_ids = rng.choice(
+            len(SLOT_ORDER), size=n_sessions, p=list(user.slot_weights.values())
+        )
         starts = []
         for slot_id in slot_ids:
-            slot = SLOT_ORDER[int(slot_id)]
-            low, high = SESSION_SLOTS[slot]
-            hour = float(rng.uniform(low, high))
-            total_minutes = int(round(hour * 60))
+            low, high = SESSION_SLOTS[SLOT_ORDER[int(slot_id)]]
+            total_minutes = int(round(float(rng.uniform(low, high)) * 60))
             session_start = datetime(
                 day.year,
                 day.month,
@@ -572,9 +507,8 @@ def simulate_user(
             starts.append(session_start)
 
         order = sorted(range(n_sessions), key=lambda index: starts[index])
-        extra_listens = n_listens - n_sessions
         allocation = 1 + rng.multinomial(
-            extra_listens, rng.dirichlet(np.ones(n_sessions))
+            n_listens - n_sessions, rng.dirichlet(np.ones(n_sessions))
         )
 
         for session_number, index in enumerate(order):
@@ -592,7 +526,7 @@ def simulate_user(
                 int(allocation[index]),
             )
 
-    user.event_count = len(state.rows) - event_start
+    user.event_count = len(state["rows"]) - event_start
 
 
 def simulate(
@@ -605,13 +539,20 @@ def simulate(
     start_date: date = SIMULATION_START_DATE,
 ) -> tuple[pd.DataFrame, list[SimUser]]:
     """Generate events and hidden users for the given catalog and seed."""
-    catalog = Catalog(tracks)
+    catalog = prepare_catalog(tracks)
     rng = np.random.default_rng(seed)
-    state = SimulationState()
+    state: dict[str, Any] = {
+        "rows": [],
+        "counter": 0,
+        "history": {},
+        "last_played": {},
+        "skip_times": {},
+    }
     users = []
 
     for user_index in range(n_users):
-        state.reset_user()
+        for key in ("history", "last_played", "skip_times"):
+            state[key].clear()
         user = build_user(rng, catalog, user_index, days_range)
         simulate_user(
             rng,
@@ -624,7 +565,7 @@ def simulate(
         )
         users.append(user)
 
-    events = pd.DataFrame(state.rows, columns=EVENT_COLUMNS)
+    events = pd.DataFrame(state["rows"], columns=EVENT_COLUMNS)
     events = events.sort_values(
         ["started_at", "event_id"], kind="mergesort"
     ).reset_index(drop=True)
@@ -638,24 +579,6 @@ def is_completed(events: pd.DataFrame) -> pd.Series:
     )
 
 
-def completion_table(events: pd.DataFrame, users: list[SimUser]) -> pd.DataFrame:
-    """Completion rate by archetype and time bucket."""
-    archetypes = {user.user_id: user.archetype for user in users}
-    frame = pd.DataFrame(
-        {
-            "archetype": events["user_id"].map(archetypes),
-            "bucket": pd.to_datetime(events["started_at"]).dt.hour.map(hour_bucket),
-            "completed": is_completed(events),
-        }
-    )
-    return (
-        frame.groupby(["archetype", "bucket"])["completed"]
-        .mean()
-        .unstack()
-        .reindex(columns=BUCKET_ORDER)
-    )
-
-
 def write_summary(
     events: pd.DataFrame,
     users: list[SimUser],
@@ -663,12 +586,25 @@ def write_summary(
 ) -> str:
     """Write the simulator report and return its markdown text."""
     events_per_user = events.groupby("user_id").size()
-    overall_completion = float(is_completed(events).mean())
+    completed = is_completed(events)
+    overall_completion = float(completed.mean())
     buckets = pd.to_datetime(events["started_at"]).dt.hour.map(hour_bucket)
-    bucket_table = (
-        is_completed(events).groupby(buckets).mean().reindex(BUCKET_ORDER)
+    bucket_table = completed.groupby(buckets).mean().reindex(BUCKET_ORDER)
+
+    archetypes = {user.user_id: user.archetype for user in users}
+    archetype_table = (
+        pd.DataFrame(
+            {
+                "archetype": events["user_id"].map(archetypes),
+                "bucket": buckets,
+                "completed": completed,
+            }
+        )
+        .groupby(["archetype", "bucket"])["completed"]
+        .mean()
+        .unstack()
+        .reindex(columns=BUCKET_ORDER)
     )
-    table = completion_table(events, users)
 
     action_counts = events["action"].value_counts().sort_index()
     source_counts = events["source"].value_counts().sort_index()
@@ -699,7 +635,7 @@ def write_summary(
         "| Archetype | " + " | ".join(BUCKET_ORDER) + " |",
         "|---|" + "---|" * len(BUCKET_ORDER),
     ]
-    for archetype, row in table.iterrows():
+    for archetype, row in archetype_table.iterrows():
         cells = " | ".join(f"{value:.3f}" for value in row)
         lines.append(f"| {archetype} | {cells} |")
 
@@ -743,22 +679,22 @@ def write_summary(
     return text
 
 
-def write_users(users: list[SimUser], path: Path = USERS_FILE) -> None:
-    """Write the hidden ground truth for every simulated user."""
-    payload = {
-        "random_seed": RANDOM_SEED,
-        "start_date": SIMULATION_START_DATE.isoformat(),
-        "users": [user.to_dict() for user in users],
-    }
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+def write_json_outputs(events: pd.DataFrame, users: list[SimUser]) -> None:
+    """Write the hidden user ground truth and the three demo users."""
+    USERS_FILE.write_text(
+        json.dumps(
+            {
+                "random_seed": RANDOM_SEED,
+                "start_date": SIMULATION_START_DATE.isoformat(),
+                "users": [user.to_dict() for user in users],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
-
-def write_demo_users(
-    events: pd.DataFrame, users: list[SimUser], count: int = 3, path: Path = DEMO_USERS_FILE
-) -> None:
-    """Export the first demo users with their full event history as JSON."""
     demo_users = []
-    for user in users[:count]:
+    for user in users[:3]:
         user_events = events[events["user_id"] == user.user_id].sort_values(
             ["started_at", "event_id"], kind="mergesort"
         )
@@ -771,18 +707,9 @@ def write_demo_users(
                 "events": user_events[EVENT_COLUMNS].to_dict(orient="records"),
             }
         )
-    path.write_text(
+    DEMO_USERS_FILE.write_text(
         json.dumps({"users": demo_users}, separators=(",", ":")), encoding="utf-8"
     )
-
-
-def file_digest(path: Path) -> str:
-    """Return the SHA-256 checksum of a file."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def main() -> None:
@@ -795,12 +722,9 @@ def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    tracks = pd.read_parquet(TRACKS_FILE)
-    events, users = simulate(tracks)
-
+    events, users = simulate(pd.read_parquet(TRACKS_FILE))
     events.to_parquet(EVENTS_FILE, index=False)
-    write_users(users)
-    write_demo_users(events, users)
+    write_json_outputs(events, users)
     report = write_summary(events, users)
 
     print(report)
@@ -808,8 +732,10 @@ def main() -> None:
     print(f"Wrote {USERS_FILE.relative_to(ROOT).as_posix()}")
     print(f"Wrote {DEMO_USERS_FILE.relative_to(ROOT).as_posix()}")
     print(f"Wrote {SUMMARY_FILE.relative_to(ROOT).as_posix()}")
-    print(f"sim_events.parquet sha256: {file_digest(EVENTS_FILE)}")
-    print(f"sim_users.json sha256:     {file_digest(USERS_FILE)}")
+    for path in (EVENTS_FILE, USERS_FILE):
+        with path.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        print(f"{path.name} sha256: {digest}")
 
 
 if __name__ == "__main__":
