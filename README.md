@@ -101,6 +101,7 @@ Tests live in `tests.py` at the repository root and do not require the dataset.
 ## Project layout
 
 ```
+ml/common.py        shared time-context helpers
 ml/preprocess.py    cleaning + feature extraction
 ml/simulator.py     synthetic users and listening histories
 ml/recommender.py   taste vectors, K-means profiles and stage 1 candidates (v0.4)
