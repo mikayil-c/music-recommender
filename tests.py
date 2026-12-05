@@ -5,6 +5,7 @@ Run from the repository root with `pytest`.
 
 from __future__ import annotations
 
+import math
 import sys
 from datetime import date
 from pathlib import Path
@@ -14,6 +15,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "ml"))
 
+import evaluate as ev
 import preprocess as pp
 import simulator as sim
 
@@ -265,3 +267,115 @@ def test_simulator_is_deterministic() -> None:
     assert [user.to_dict() for user in first_users] == [
         user.to_dict() for user in second_users
     ]
+
+
+def make_split_events() -> pd.DataFrame:
+    """Two users with ten active days each and two events per day."""
+    rows = []
+    for user_id in ("u1", "u2"):
+        for day in range(1, 11):
+            for hour in (6, 20):
+                rows.append(
+                    {
+                        "event_id": f"{user_id}-{day:02d}-{hour:02d}",
+                        "user_id": user_id,
+                        "track_id": f"track_{day}",
+                        "started_at": f"2026-09-{day:02d}T{hour:02d}:00:00+03:00",
+                        "completion_ratio": 0.9,
+                        "action": "play",
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def test_recall_at_k_hand_computed() -> None:
+    recommended = ["a", "b", "c"]
+    relevant = {"b", "d"}
+
+    assert ev.recall_at_k(recommended, relevant, 1) == 0.0
+    assert ev.recall_at_k(recommended, relevant, 2) == 0.5
+    assert ev.recall_at_k(["d", "b", "a"], relevant, 2) == 1.0
+
+
+def test_ndcg_at_k_hand_computed() -> None:
+    one_relevant = {"b"}
+    assert ev.ndcg_at_k(["b", "a"], one_relevant, 2) == 1.0
+    assert ev.ndcg_at_k(["a", "b"], one_relevant, 1) == 0.0
+    assert np.isclose(
+        ev.ndcg_at_k(["a", "b", "c"], one_relevant, 3), 1.0 / math.log2(3)
+    )
+
+    two_relevant = {"b", "d"}
+    expected = (1.0 / math.log2(3)) / (1.0 + 1.0 / math.log2(3))
+    assert np.isclose(ev.ndcg_at_k(["a", "b"], two_relevant, 2), expected)
+    assert ev.ndcg_at_k(["d", "b"], two_relevant, 2) == 1.0
+
+
+def test_roc_auc_hand_computed() -> None:
+    assert ev.roc_auc([1, 0, 1, 0], [0.9, 0.8, 0.7, 0.1]) == 0.75
+    assert ev.roc_auc([1, 0], [0.5, 0.5]) == 0.5
+    assert ev.roc_auc([1, 1, 0, 0], [0.9, 0.8, 0.2, 0.1]) == 1.0
+    assert math.isnan(ev.roc_auc([1, 1], [0.9, 0.1]))
+
+
+def test_time_split_uses_earliest_days_for_training() -> None:
+    events = make_split_events()
+    train, test = ev.split_train_test(events, train_fraction=0.8)
+
+    assert len(train) == 32
+    assert len(test) == 8
+    assert set(train.index).isdisjoint(test.index)
+
+    train_days = pd.to_datetime(train["started_at"]).dt.date
+    test_days = pd.to_datetime(test["started_at"]).dt.date
+    assert train_days.max() < test_days.min()
+
+    for user_id in ("u1", "u2"):
+        user_train_days = set(
+            train_days[train["user_id"] == user_id]
+        )
+        user_test_days = set(test_days[test["user_id"] == user_id])
+        assert user_train_days == {date(2026, 9, day) for day in range(1, 9)}
+        assert user_test_days == {date(2026, 9, 9), date(2026, 9, 10)}
+
+
+def test_events_before_excludes_future_and_equal_timestamps() -> None:
+    events = make_split_events()
+    user_events = events[events["user_id"] == "u1"]
+    query_time = pd.Timestamp("2026-09-05T20:00:00+03:00")
+
+    history = ev.events_before(user_events, query_time)
+    timestamps = pd.to_datetime(history["started_at"])
+
+    assert len(history) == 9
+    assert (timestamps < query_time).all()
+    assert "2026-09-05T20:00:00+03:00" not in history["started_at"].tolist()
+
+
+def test_bucket_period_start_handles_night_across_midnight() -> None:
+    timestamps = pd.Series(
+        pd.to_datetime(
+            [
+                "2026-09-02T02:00:00+03:00",
+                "2026-09-01T23:00:00+03:00",
+                "2026-09-01T06:00:00+03:00",
+                "2026-09-01T13:00:00+03:00",
+                "2026-09-01T18:00:00+03:00",
+            ]
+        )
+    )
+    starts = ev.bucket_period_start(timestamps)
+
+    assert starts.iloc[0] == pd.Timestamp("2026-09-01T22:00:00+03:00")
+    assert starts.iloc[1] == pd.Timestamp("2026-09-01T22:00:00+03:00")
+    assert starts.iloc[2] == pd.Timestamp("2026-09-01T05:00:00+03:00")
+    assert starts.iloc[3] == pd.Timestamp("2026-09-01T12:00:00+03:00")
+    assert starts.iloc[4] == pd.Timestamp("2026-09-01T17:00:00+03:00")
+
+
+def test_popularity_candidates_skip_excluded_tracks() -> None:
+    order = np.array(["a", "b", "c", "d"], dtype=object)
+
+    assert ev.top_popular(order, 2, {"b"}) == ["a", "c"]
+    assert ev.top_popular(order, 10, {"a", "d"}) == ["b", "c"]
+
