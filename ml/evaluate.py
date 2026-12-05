@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 import recommender as rec
+import simulator as sim
 
 RANDOM_SEED = 42
 N_EVAL_USERS = 50
@@ -28,7 +29,7 @@ RECENT_PLAY_WINDOW = pd.Timedelta(hours=24)
 # A bucket starts at this local hour and lasts this many hours.
 BUCKET_START_HOUR = {"morning": 5, "afternoon": 12, "evening": 17, "night": 22}
 BUCKET_LENGTH_HOURS = {"morning": 7, "afternoon": 5, "evening": 5, "night": 7}
-BUCKET_ORDER = rec.BUCKET_ORDER
+BUCKET_ORDER = sim.BUCKET_ORDER
 
 REPORT_VERSION = "v0.4"
 ROOT = Path(__file__).resolve().parents[1]
@@ -281,7 +282,7 @@ def evaluate_baselines(
                         vectors,
                         track_index,
                         query_time,
-                        rec.hour_bucket(query_time.hour),
+                        sim.hour_bucket(query_time.hour),
                         limit=MAX_K,
                     )
                 ],

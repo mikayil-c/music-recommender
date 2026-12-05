@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
 
+import simulator as sim
+
 RANDOM_SEED = 42
 POSITIVE_HALF_LIFE_DAYS = 30.0
 NEGATIVE_HALF_LIFE_DAYS = 10.0
@@ -33,28 +35,12 @@ CANDIDATE_COUNT = 200
 RECENT_PLAY_WINDOW = pd.Timedelta(hours=24)
 DISLIKE_WINDOW = pd.Timedelta(days=30)
 
-TIME_BUCKETS = {
-    "morning": range(5, 12),
-    "afternoon": range(12, 17),
-    "evening": range(17, 22),
-    "night": tuple(range(22, 24)) + tuple(range(0, 5)),
-}
-BUCKET_ORDER = ["morning", "afternoon", "evening", "night"]
-
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
 TRACKS_FILE = DATA_DIR / "tracks.parquet"
 VECTORS_FILE = DATA_DIR / "track_vectors.npy"
 INDEX_FILE = DATA_DIR / "track_index.json"
 EVENTS_FILE = DATA_DIR / "sim_events.parquet"
-
-
-def hour_bucket(hour: int) -> str:
-    """Map a local hour to its time bucket."""
-    for bucket, hours in TIME_BUCKETS.items():
-        if hour in hours:
-            return bucket
-    raise ValueError(f"Invalid hour: {hour}")
 
 
 def decayed_weight(signal: float, age_days: float) -> float:
@@ -88,7 +74,7 @@ def event_signals(events: pd.DataFrame, bucket: str | None = None) -> np.ndarray
 
     early_skip = (actions == "skip") & (listened_ms < EARLY_SKIP_MS) & (signals == 0)
     if bucket is not None:
-        event_buckets = pd.to_datetime(events["started_at"]).dt.hour.map(hour_bucket)
+        event_buckets = pd.to_datetime(events["started_at"]).dt.hour.map(sim.hour_bucket)
         early_skip &= event_buckets.to_numpy() == bucket
     signals[early_skip] = SIGNAL_EARLY_SKIP
 
@@ -354,7 +340,7 @@ def demo() -> None:
             ["started_at", "event_id"], kind="mergesort"
         )
         now = user_events["started_at"].max() + pd.Timedelta(seconds=1)
-        bucket = hour_bucket(now.hour)
+        bucket = sim.hour_bucket(now.hour)
         positive_events = int(np.sum(event_signals(user_events, bucket) > 0))
         profiles = build_taste_profiles(
             user_events, vectors, track_index, now, bucket
