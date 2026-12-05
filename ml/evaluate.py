@@ -1,8 +1,8 @@
 """Evaluation protocol and baselines for the simulated listening logs.
 
 Run from the repository root with `python ml/evaluate.py`.
-Requires `data/tracks.parquet` and `data/sim_events.parquet` (v0.1 and v0.2).
-Writes `reports/eval_v0.3.json` and `reports/eval_v0.3.md`.
+Requires the preprocessing and simulator outputs (v0.1 and v0.2).
+Writes `reports/eval_v0.4.json` and `reports/eval_v0.4.md`.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from typing import Iterable, Sequence
 import numpy as np
 import pandas as pd
 
-import simulator as sim
+import recommender as rec
 
 RANDOM_SEED = 42
 N_EVAL_USERS = 50
@@ -28,9 +28,9 @@ RECENT_PLAY_WINDOW = pd.Timedelta(hours=24)
 # A bucket starts at this local hour and lasts this many hours.
 BUCKET_START_HOUR = {"morning": 5, "afternoon": 12, "evening": 17, "night": 22}
 BUCKET_LENGTH_HOURS = {"morning": 7, "afternoon": 5, "evening": 5, "night": 7}
-BUCKET_ORDER = sim.BUCKET_ORDER
+BUCKET_ORDER = rec.BUCKET_ORDER
 
-REPORT_VERSION = "v0.3"
+REPORT_VERSION = "v0.4"
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
 REPORTS_DIR = ROOT / "reports"
@@ -203,11 +203,13 @@ def top_popular(
 def evaluate_baselines(
     events: pd.DataFrame,
     tracks: pd.DataFrame,
+    vectors: np.ndarray,
+    track_index: dict[str, int],
     seed: int = RANDOM_SEED,
     n_users: int = N_EVAL_USERS,
     train_fraction: float = TRAIN_FRACTION,
 ) -> dict:
-    """Evaluate the random and popularity baselines on the simulated logs."""
+    """Evaluate random, popularity and taste-vector baselines on the logs."""
     events = events.copy()
     events["started_at"] = pd.to_datetime(events["started_at"])
     train_events, test_events = split_train_test(events, train_fraction)
@@ -237,7 +239,7 @@ def evaluate_baselines(
     ]
     scores: dict[str, dict[str, list[float]]] = {
         model: {name: [] for name in metric_names}
-        for model in ("random", "popularity")
+        for model in ("random", "popularity", "taste")
     }
     relevant_counts: list[int] = []
 
@@ -271,6 +273,18 @@ def evaluate_baselines(
             recommendations = {
                 "random": sample_random(rng, catalog_ids, MAX_K, excluded),
                 "popularity": top_popular(popularity_order, MAX_K, excluded),
+                "taste": [
+                    track_id
+                    for track_id, _ in rec.recommend_taste_only(
+                        history_events,
+                        tracks,
+                        vectors,
+                        track_index,
+                        query_time,
+                        rec.hour_bucket(query_time.hour),
+                        limit=MAX_K,
+                    )
+                ],
             }
             relevant_counts.append(len(relevant))
             for model, ranked in recommendations.items():
@@ -322,7 +336,7 @@ def write_reports(
     separator = "|---|" + "---|" * (2 * len(K_VALUES))
 
     lines = [
-        f"# Evaluation {REPORT_VERSION} - baselines",
+        f"# Evaluation {REPORT_VERSION} - baselines and taste vectors",
         "",
         f"- Random seed: {result['random_seed']}",
         f"- Users evaluated: {result['evaluated_users']} "
@@ -351,6 +365,11 @@ def write_reports(
         "",
         "- **Random**: uniform sample of catalog tracks without replacement.",
         "- **Popularity**: tracks ordered by `track_popularity` (ties by `track_id`).",
+        "- **Taste** (baseline c): stage 1 candidate generation only. A decayed taste "
+        "vector is built from the user's events (positive half-life 30 days, negative "
+        "10 days), split into 1-3 K-means profiles, searched with numpy cosine "
+        "similarity, filtered by the 24-hour replay window and the 30-day dislike "
+        "window, and ranked by best profile similarity. No context and no ranker.",
         "",
         "## Results",
         "",
@@ -377,9 +396,9 @@ def main() -> None:
             "Missing evaluation inputs. Run ml/preprocess.py and ml/simulator.py first."
         )
 
-    tracks = pd.read_parquet(TRACKS_FILE)
     events = pd.read_parquet(EVENTS_FILE)
-    result = evaluate_baselines(events, tracks)
+    tracks, vectors, track_index = rec.load_catalog()
+    result = evaluate_baselines(events, tracks, vectors, track_index)
     report = write_reports(result)
 
     print(report)
