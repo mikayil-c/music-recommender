@@ -15,6 +15,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "ml"))
 
+import common
 import evaluate as ev
 import preprocess as pp
 import recommender as rec
@@ -219,7 +220,7 @@ def test_hour_bucket_boundaries() -> None:
         23: "night",
     }
     for hour, bucket in expected.items():
-        assert sim.hour_bucket(hour) == bucket
+        assert common.hour_bucket(hour) == bucket
 
 
 def test_simulator_event_schema() -> None:

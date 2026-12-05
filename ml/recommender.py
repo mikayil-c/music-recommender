@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
 
-import simulator as sim
+import common
 
 RANDOM_SEED = 42
 POSITIVE_HALF_LIFE_DAYS = 30.0
@@ -74,7 +74,7 @@ def event_signals(events: pd.DataFrame, bucket: str | None = None) -> np.ndarray
 
     early_skip = (actions == "skip") & (listened_ms < EARLY_SKIP_MS) & (signals == 0)
     if bucket is not None:
-        event_buckets = pd.to_datetime(events["started_at"]).dt.hour.map(sim.hour_bucket)
+        event_buckets = pd.to_datetime(events["started_at"]).dt.hour.map(common.hour_bucket)
         early_skip &= event_buckets.to_numpy() == bucket
     signals[early_skip] = SIGNAL_EARLY_SKIP
 
@@ -340,7 +340,7 @@ def demo() -> None:
             ["started_at", "event_id"], kind="mergesort"
         )
         now = user_events["started_at"].max() + pd.Timedelta(seconds=1)
-        bucket = sim.hour_bucket(now.hour)
+        bucket = common.hour_bucket(now.hour)
         positive_events = int(np.sum(event_signals(user_events, bucket) > 0))
         profiles = build_taste_profiles(
             user_events, vectors, track_index, now, bucket
