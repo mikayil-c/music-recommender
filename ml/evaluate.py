@@ -1,0 +1,391 @@
+"""Evaluation protocol and baselines for the simulated listening logs.
+
+Run from the repository root with `python ml/evaluate.py`.
+Requires `data/tracks.parquet` and `data/sim_events.parquet` (v0.1 and v0.2).
+Writes `reports/eval_v0.3.json` and `reports/eval_v0.3.md`.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Iterable, Sequence
+
+import numpy as np
+import pandas as pd
+
+import simulator as sim
+
+RANDOM_SEED = 42
+N_EVAL_USERS = 50
+TRAIN_FRACTION = 0.8
+K_VALUES = (10, 20)
+MAX_K = max(K_VALUES)
+COMPLETION_THRESHOLD = 0.8
+RECENT_PLAY_WINDOW = pd.Timedelta(hours=24)
+
+# A bucket starts at this local hour and lasts this many hours.
+BUCKET_START_HOUR = {"morning": 5, "afternoon": 12, "evening": 17, "night": 22}
+BUCKET_LENGTH_HOURS = {"morning": 7, "afternoon": 5, "evening": 5, "night": 7}
+BUCKET_ORDER = sim.BUCKET_ORDER
+
+REPORT_VERSION = "v0.3"
+ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT / "data"
+REPORTS_DIR = ROOT / "reports"
+TRACKS_FILE = DATA_DIR / "tracks.parquet"
+EVENTS_FILE = DATA_DIR / "sim_events.parquet"
+JSON_REPORT = REPORTS_DIR / f"eval_{REPORT_VERSION}.json"
+MD_REPORT = REPORTS_DIR / f"eval_{REPORT_VERSION}.md"
+
+
+def recall_at_k(
+    recommended: Sequence[str], relevant: Iterable[str], k: int
+) -> float:
+    """Fraction of relevant tracks that appear in the first k recommendations."""
+    relevant_set = set(relevant)
+    if not relevant_set:
+        return 0.0
+    hits = len(set(recommended[:k]) & relevant_set)
+    return hits / len(relevant_set)
+
+
+def ndcg_at_k(
+    recommended: Sequence[str], relevant: Iterable[str], k: int
+) -> float:
+    """Normalized discounted cumulative gain with binary relevance."""
+    relevant_set = set(relevant)
+    if not relevant_set:
+        return 0.0
+    dcg = sum(
+        1.0 / math.log2(position + 2)
+        for position, track_id in enumerate(recommended[:k])
+        if track_id in relevant_set
+    )
+    ideal = sum(
+        1.0 / math.log2(position + 2)
+        for position in range(min(k, len(relevant_set)))
+    )
+    return dcg / ideal
+
+
+def roc_auc(labels: Sequence[int], scores: Sequence[float]) -> float:
+    """ROC-AUC from the Mann-Whitney U statistic, with average ranks for ties.
+
+    Returns NaN when the sample contains only one class.
+    """
+    labels_array = np.asarray(labels, dtype=np.int64)
+    scores_array = np.asarray(scores, dtype=np.float64)
+    if labels_array.size == 0:
+        raise ValueError("roc_auc needs at least one sample")
+    if labels_array.size != scores_array.size:
+        raise ValueError("labels and scores must have the same length")
+
+    n_positive = int(np.sum(labels_array == 1))
+    n_negative = int(np.sum(labels_array == 0))
+    if n_positive == 0 or n_negative == 0:
+        return float("nan")
+
+    order = np.argsort(scores_array, kind="mergesort")
+    sorted_scores = scores_array[order]
+    ranks = np.empty(scores_array.size, dtype=np.float64)
+    start = 0
+    while start < scores_array.size:
+        end = start + 1
+        while end < scores_array.size and sorted_scores[end] == sorted_scores[start]:
+            end += 1
+        average_rank = 0.5 * (start + 1 + end)
+        ranks[order[start:end]] = average_rank
+        start = end
+
+    positive_rank_sum = float(np.sum(ranks[labels_array == 1]))
+    return (positive_rank_sum - n_positive * (n_positive + 1) / 2.0) / (
+        n_positive * n_negative
+    )
+
+
+def bucket_period_start(timestamps: pd.Series) -> pd.Series:
+    """Return the start timestamp of the time bucket that contains each event.
+
+    The night bucket runs from 22:00 to 05:00, so early-morning events are
+    assigned to the previous day's night period.
+    """
+    timestamps = pd.to_datetime(timestamps)
+    hours = timestamps.dt.hour
+    midnight = timestamps.dt.normalize()
+    starts = pd.Series(pd.NaT, index=timestamps.index, dtype=timestamps.dtype)
+
+    for bucket in BUCKET_ORDER:
+        start_hour = BUCKET_START_HOUR[bucket]
+        if bucket == "night":
+            late = hours >= start_hour
+            early = hours < start_hour + BUCKET_LENGTH_HOURS[bucket] - 24
+            starts[late] = midnight[late] + pd.Timedelta(hours=start_hour)
+            starts[early] = (
+                midnight[early]
+                - pd.Timedelta(hours=24)
+                + pd.Timedelta(hours=start_hour)
+            )
+        else:
+            end_hour = start_hour + BUCKET_LENGTH_HOURS[bucket]
+            mask = (hours >= start_hour) & (hours < end_hour)
+            starts[mask] = midnight[mask] + pd.Timedelta(hours=start_hour)
+
+    return starts
+
+
+def split_train_test(
+    events: pd.DataFrame, train_fraction: float = TRAIN_FRACTION
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split each user's events by calendar day: earliest days train, latest test.
+
+    The split is never random. A user with a single active day contributes only
+    training events, so that user cannot be evaluated.
+    """
+    if not 0.0 < train_fraction < 1.0:
+        raise ValueError("train_fraction must be between 0 and 1")
+
+    days = pd.to_datetime(events["started_at"]).dt.date
+    train_mask = pd.Series(False, index=events.index)
+
+    for _, user_days in days.groupby(events["user_id"]):
+        unique_days = np.array(sorted(user_days.unique()))
+        if len(unique_days) < 2:
+            continue
+        train_count = max(
+            1, min(len(unique_days) - 1, int(len(unique_days) * train_fraction))
+        )
+        train_days = set(unique_days[:train_count])
+        train_mask.loc[user_days.index] = user_days.isin(train_days)
+
+    return events.loc[train_mask].copy(), events.loc[~train_mask].copy()
+
+
+def events_before(events: pd.DataFrame, when: pd.Timestamp) -> pd.DataFrame:
+    """Return the events of one user that happened strictly before `when`."""
+    timestamps = pd.to_datetime(events["started_at"])
+    return events.loc[timestamps < pd.Timestamp(when)]
+
+
+def sample_random(
+    rng: np.random.Generator,
+    catalog_ids: np.ndarray,
+    k: int,
+    excluded: set[str],
+) -> list[str]:
+    """Uniform sample of catalog tracks, without replacement and without exclusions."""
+    if excluded:
+        keep = ~np.isin(catalog_ids, np.fromiter(excluded, dtype=catalog_ids.dtype))
+        allowed = catalog_ids[keep]
+    else:
+        allowed = catalog_ids
+    if len(allowed) == 0:
+        return []
+    size = min(k, len(allowed))
+    return rng.choice(allowed, size=size, replace=False).tolist()
+
+
+def top_popular(
+    popularity_order: np.ndarray, k: int, excluded: set[str]
+) -> list[str]:
+    """First k tracks in popularity order, skipping excluded tracks."""
+    picked: list[str] = []
+    for track_id in popularity_order:
+        if track_id in excluded:
+            continue
+        picked.append(track_id)
+        if len(picked) == k:
+            break
+    return picked
+
+
+def evaluate_baselines(
+    events: pd.DataFrame,
+    tracks: pd.DataFrame,
+    seed: int = RANDOM_SEED,
+    n_users: int = N_EVAL_USERS,
+    train_fraction: float = TRAIN_FRACTION,
+) -> dict:
+    """Evaluate the random and popularity baselines on the simulated logs."""
+    events = events.copy()
+    events["started_at"] = pd.to_datetime(events["started_at"])
+    train_events, test_events = split_train_test(events, train_fraction)
+    test_events["_period_start"] = bucket_period_start(test_events["started_at"])
+    test_events["_completed"] = (
+        test_events["completion_ratio"] >= COMPLETION_THRESHOLD
+    )
+
+    rng = np.random.default_rng(seed)
+    user_ids = np.array(sorted(events["user_id"].unique()), dtype=object)
+    sampled_users = np.sort(
+        rng.choice(user_ids, size=min(n_users, len(user_ids)), replace=False)
+    )
+
+    catalog_ids = np.array(sorted(tracks["track_id"].unique()), dtype=object)
+    popularity_order = (
+        tracks.sort_values(
+            ["track_popularity", "track_id"],
+            ascending=[False, True],
+            kind="mergesort",
+        )["track_id"]
+        .to_numpy()
+    )
+
+    metric_names = [
+        f"{metric}@{k}" for metric in ("recall", "ndcg") for k in K_VALUES
+    ]
+    scores: dict[str, dict[str, list[float]]] = {
+        model: {name: [] for name in metric_names}
+        for model in ("random", "popularity")
+    }
+    relevant_counts: list[int] = []
+
+    for user_id in sampled_users:
+        user_all = events[events["user_id"] == user_id].sort_values(
+            ["started_at", "event_id"], kind="mergesort"
+        )
+        user_test = test_events[test_events["user_id"] == user_id]
+        test_days = set(pd.to_datetime(user_test["started_at"]).dt.date)
+
+        for period_start, period_events in user_test.groupby(
+            "_period_start", sort=True
+        ):
+            if period_start.date() not in test_days:
+                continue
+
+            relevant = set(
+                period_events.loc[period_events["_completed"], "track_id"]
+            )
+            if not relevant:
+                continue
+
+            query_time = pd.Timestamp(period_start)
+            history_events = events_before(user_all, query_time)
+            recent_events = history_events.loc[
+                pd.to_datetime(history_events["started_at"])
+                >= query_time - RECENT_PLAY_WINDOW
+            ]
+            excluded = set(recent_events["track_id"])
+
+            recommendations = {
+                "random": sample_random(rng, catalog_ids, MAX_K, excluded),
+                "popularity": top_popular(popularity_order, MAX_K, excluded),
+            }
+            relevant_counts.append(len(relevant))
+            for model, ranked in recommendations.items():
+                for k in K_VALUES:
+                    scores[model][f"recall@{k}"].append(
+                        recall_at_k(ranked, relevant, k)
+                    )
+                    scores[model][f"ndcg@{k}"].append(
+                        ndcg_at_k(ranked, relevant, k)
+                    )
+
+    if not relevant_counts:
+        raise ValueError("No test query with a relevant track was found")
+
+    return {
+        "version": REPORT_VERSION,
+        "random_seed": seed,
+        "available_users": int(len(user_ids)),
+        "evaluated_users": int(len(sampled_users)),
+        "train_fraction": train_fraction,
+        "train_events": int(len(train_events)),
+        "test_events": int(len(test_events)),
+        "catalog_size": int(len(catalog_ids)),
+        "queries": int(len(relevant_counts)),
+        "mean_relevant_per_query": float(np.mean(relevant_counts)),
+        "models": {
+            model: {
+                name: float(np.mean(values))
+                for name, values in model_scores.items()
+            }
+            for model, model_scores in scores.items()
+        },
+    }
+
+
+def write_reports(
+    result: dict, json_path: Path = JSON_REPORT, md_path: Path = MD_REPORT
+) -> str:
+    """Write the JSON and Markdown evaluation reports, returning the Markdown."""
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+    metric_labels = {"recall": "Recall", "ndcg": "NDCG"}
+    header = "| Model | " + " | ".join(
+        f"{metric_labels[metric]}@{k}"
+        for metric in ("recall", "ndcg")
+        for k in K_VALUES
+    ) + " |"
+    separator = "|---|" + "---|" * (2 * len(K_VALUES))
+
+    lines = [
+        f"# Evaluation {REPORT_VERSION} - baselines",
+        "",
+        f"- Random seed: {result['random_seed']}",
+        f"- Users evaluated: {result['evaluated_users']} "
+        f"(sampled from {result['available_users']})",
+        f"- Train fraction: {result['train_fraction']:.2f}",
+        f"- Events: {result['train_events']:,} train, {result['test_events']:,} test",
+        f"- Queries: {result['queries']:,}",
+        f"- Mean relevant tracks per query: {result['mean_relevant_per_query']:.2f}",
+        f"- Catalog size: {result['catalog_size']:,} tracks",
+        "",
+        "## Protocol",
+        "",
+        "- The split is per user and by calendar day: the first 80% of each user's "
+        "active days are training data, the last 20% are test data. The split is "
+        "never random.",
+        "- One query is made at the start of every time bucket of every test day "
+        "(05:00 morning, 12:00 afternoon, 17:00 evening, 22:00 night, local time). "
+        "The night bucket runs from 22:00 to 05:00 across midnight.",
+        "- Relevant tracks are the distinct tracks the user completed "
+        f"(completion_ratio >= {COMPLETION_THRESHOLD}) inside that bucket.",
+        "- Only events strictly before the query time are used, and tracks played in "
+        "the previous 24 hours are excluded from the candidates.",
+        "- Queries without a relevant track are skipped because recall is undefined.",
+        "",
+        "## Models",
+        "",
+        "- **Random**: uniform sample of catalog tracks without replacement.",
+        "- **Popularity**: tracks ordered by `track_popularity` (ties by `track_id`).",
+        "",
+        "## Results",
+        "",
+        header,
+        separator,
+    ]
+    for model, metrics in result["models"].items():
+        cells = " | ".join(
+            f"{metrics[f'{metric}@{k}']:.4f}"
+            for metric in ("recall", "ndcg")
+            for k in K_VALUES
+        )
+        lines.append(f"| {model.capitalize()} | {cells} |")
+
+    text = "\n".join(lines) + "\n"
+    md_path.write_text(text, encoding="utf-8")
+    return text
+
+
+def main() -> None:
+    """Run the evaluation and write both reports."""
+    if not TRACKS_FILE.exists() or not EVENTS_FILE.exists():
+        raise FileNotFoundError(
+            "Missing evaluation inputs. Run ml/preprocess.py and ml/simulator.py first."
+        )
+
+    tracks = pd.read_parquet(TRACKS_FILE)
+    events = pd.read_parquet(EVENTS_FILE)
+    result = evaluate_baselines(events, tracks)
+    report = write_reports(result)
+
+    print(report)
+    print(f"Wrote {JSON_REPORT.relative_to(ROOT).as_posix()}")
+    print(f"Wrote {MD_REPORT.relative_to(ROOT).as_posix()}")
+
+
+if __name__ == "__main__":
+    main()
