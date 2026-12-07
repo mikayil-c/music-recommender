@@ -1,4 +1,4 @@
-"""Unit tests for the preprocessing pipeline.
+"""Unit tests for the preprocessing, simulator, evaluation and ranker modules.
 
 Run from the repository root with `pytest`.
 """
