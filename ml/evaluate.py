@@ -1,8 +1,8 @@
-"""Evaluation protocol and baselines for the simulated listening logs.
+"""Evaluation protocol, baselines and context ranker for the simulated logs.
 
 Run from the repository root with `python ml/evaluate.py`.
-Requires the preprocessing and simulator outputs (v0.1 and v0.2).
-Writes `reports/eval_v0.4.json` and `reports/eval_v0.4.md`.
+Requires preprocessing, simulator and ranker outputs (v0.1, v0.2, v0.5).
+Writes `reports/eval_v0.5.json` and `reports/eval_v0.5.md`.
 """
 
 from __future__ import annotations
@@ -24,7 +24,8 @@ except ImportError:  # running as a plain script, e.g. `python ml/evaluate.py`
 
 RANDOM_SEED = 42
 N_EVAL_USERS = 50
-TRAIN_FRACTION = 0.8
+N_TASTE_USERS = 20
+TRAIN_FRACTION = common.TRAIN_FRACTION
 K_VALUES = (10, 20)
 MAX_K = max(K_VALUES)
 COMPLETION_THRESHOLD = 0.8
@@ -35,12 +36,13 @@ BUCKET_START_HOUR = {"morning": 5, "afternoon": 12, "evening": 17, "night": 22}
 BUCKET_LENGTH_HOURS = {"morning": 7, "afternoon": 5, "evening": 5, "night": 7}
 BUCKET_ORDER = common.BUCKET_ORDER
 
-REPORT_VERSION = "v0.4"
+REPORT_VERSION = "v0.5"
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
 REPORTS_DIR = ROOT / "reports"
 TRACKS_FILE = DATA_DIR / "tracks.parquet"
 EVENTS_FILE = DATA_DIR / "sim_events.parquet"
+USERS_FILE = DATA_DIR / "sim_users.json"
 JSON_REPORT = REPORTS_DIR / f"eval_{REPORT_VERSION}.json"
 MD_REPORT = REPORTS_DIR / f"eval_{REPORT_VERSION}.md"
 
@@ -143,28 +145,8 @@ def bucket_period_start(timestamps: pd.Series) -> pd.Series:
 def split_train_test(
     events: pd.DataFrame, train_fraction: float = TRAIN_FRACTION
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Split each user's events by calendar day: earliest days train, latest test.
-
-    The split is never random. A user with a single active day contributes only
-    training events, so that user cannot be evaluated.
-    """
-    if not 0.0 < train_fraction < 1.0:
-        raise ValueError("train_fraction must be between 0 and 1")
-
-    days = pd.to_datetime(events["started_at"]).dt.date
-    train_mask = pd.Series(False, index=events.index)
-
-    for _, user_days in days.groupby(events["user_id"]):
-        unique_days = np.array(sorted(user_days.unique()))
-        if len(unique_days) < 2:
-            continue
-        train_count = max(
-            1, min(len(unique_days) - 1, int(len(unique_days) * train_fraction))
-        )
-        train_days = set(unique_days[:train_count])
-        train_mask.loc[user_days.index] = user_days.isin(train_days)
-
-    return events.loc[train_mask].copy(), events.loc[~train_mask].copy()
+    """Split each user's events by calendar day, delegating to the shared helper."""
+    return common.split_train_test(events, train_fraction)
 
 
 def events_before(events: pd.DataFrame, when: pd.Timestamp) -> pd.DataFrame:
@@ -205,16 +187,49 @@ def top_popular(
     return picked
 
 
-def evaluate_baselines(
+def score_test_events(
+    events: pd.DataFrame,
+    test_events: pd.DataFrame,
+    tracks: pd.DataFrame,
+    vectors: np.ndarray,
+    track_index: dict[str, int],
+    artifact: dict,
+) -> dict:
+    """ROC-AUC of the full and ablated rankers on every test event."""
+    include_mask = pd.Series(
+        events.index.isin(test_events.index), index=events.index
+    )
+    features = rec.generate_event_features(
+        events, tracks, vectors, track_index, include_mask
+    )
+    labels = rec.completed_labels(events.loc[features.index])
+    full_scores = rec.predict_scores(artifact, features, "model")
+    ablation_scores = rec.predict_scores(artifact, features, "ablation_model")
+    return {
+        "rows": int(len(features)),
+        "full": float(roc_auc(labels, full_scores)),
+        "ablation": float(roc_auc(labels, ablation_scores)),
+    }
+
+
+def evaluate_models(
     events: pd.DataFrame,
     tracks: pd.DataFrame,
     vectors: np.ndarray,
     track_index: dict[str, int],
+    artifact: dict,
+    favorite_genres: dict[str, list[str]] | None = None,
     seed: int = RANDOM_SEED,
     n_users: int = N_EVAL_USERS,
+    n_taste_users: int = N_TASTE_USERS,
     train_fraction: float = TRAIN_FRACTION,
 ) -> dict:
-    """Evaluate random, popularity and taste-vector baselines on the logs."""
+    """Evaluate the four methods and the context ablation on the logs."""
+    if artifact.get("ablation_model") is None:
+        raise ValueError(
+            "Ranker artifact has no ablation model. Run `python ml/recommender.py`."
+        )
+
     events = events.copy()
     events["started_at"] = pd.to_datetime(events["started_at"])
     train_events, test_events = split_train_test(events, train_fraction)
@@ -228,6 +243,8 @@ def evaluate_baselines(
     sampled_users = np.sort(
         rng.choice(user_ids, size=min(n_users, len(user_ids)), replace=False)
     )
+    taste_users = set(sampled_users[:n_taste_users])
+    genres_by_track = tracks.set_index("track_id")["playlist_genre"].to_dict()
 
     catalog_ids = np.array(sorted(tracks["track_id"].unique()), dtype=object)
     popularity_order = (
@@ -242,11 +259,13 @@ def evaluate_baselines(
     metric_names = [
         f"{metric}@{k}" for metric in ("recall", "ndcg") for k in K_VALUES
     ]
+    model_names = ("random", "popularity", "taste", "full", "ablation")
     scores: dict[str, dict[str, list[float]]] = {
-        model: {name: [] for name in metric_names}
-        for model in ("random", "popularity", "taste")
+        model: {name: [] for name in metric_names} for model in model_names
     }
     relevant_counts: list[int] = []
+    hidden_hits = 0
+    hidden_recommendations = 0
 
     for user_id in sampled_users:
         user_all = events[events["user_id"] == user_id].sort_values(
@@ -254,6 +273,7 @@ def evaluate_baselines(
         )
         user_test = test_events[test_events["user_id"] == user_id]
         test_days = set(pd.to_datetime(user_test["started_at"]).dt.date)
+        favorite = set((favorite_genres or {}).get(str(user_id), []))
 
         for period_start, period_events in user_test.groupby(
             "_period_start", sort=True
@@ -274,6 +294,7 @@ def evaluate_baselines(
                 >= query_time - RECENT_PLAY_WINDOW
             ]
             excluded = set(recent_events["track_id"])
+            bucket = common.hour_bucket(query_time.hour)
 
             recommendations = {
                 "random": sample_random(rng, catalog_ids, MAX_K, excluded),
@@ -286,11 +307,29 @@ def evaluate_baselines(
                         vectors,
                         track_index,
                         query_time,
-                        common.hour_bucket(query_time.hour),
+                        bucket,
                         limit=MAX_K,
                     )
                 ],
             }
+            ranker_lists = rec.rank_with_ranker_models(
+                history_events,
+                tracks,
+                vectors,
+                track_index,
+                artifact,
+                query_time,
+                bucket,
+                limit=MAX_K,
+                model_keys=("model", "ablation_model"),
+            )
+            recommendations["full"] = [
+                track_id for track_id, _ in ranker_lists["model"]
+            ]
+            recommendations["ablation"] = [
+                track_id for track_id, _ in ranker_lists["ablation_model"]
+            ]
+
             relevant_counts.append(len(relevant))
             for model, ranked in recommendations.items():
                 for k in K_VALUES:
@@ -301,8 +340,39 @@ def evaluate_baselines(
                         ndcg_at_k(ranked, relevant, k)
                     )
 
+            if user_id in taste_users and favorite:
+                hidden_hits += sum(
+                    1
+                    for track_id in recommendations["full"]
+                    if genres_by_track.get(track_id) in favorite
+                )
+                hidden_recommendations += len(recommendations["full"])
+
     if not relevant_counts:
         raise ValueError("No test query with a relevant track was found")
+
+    models = {
+        model: {
+            name: float(np.mean(values)) for name, values in model_scores.items()
+        }
+        for model, model_scores in scores.items()
+    }
+    auc = score_test_events(
+        events, test_events, tracks, vectors, track_index, artifact
+    )
+    deltas = {
+        name: models["full"][name] - models["ablation"][name]
+        for name in metric_names
+    }
+    hidden_taste = {
+        "users": len(taste_users),
+        "recommendations": int(hidden_recommendations),
+        "favorite_genre_share": (
+            float(hidden_hits / hidden_recommendations)
+            if hidden_recommendations
+            else float("nan")
+        ),
+    }
 
     return {
         "version": REPORT_VERSION,
@@ -315,12 +385,23 @@ def evaluate_baselines(
         "catalog_size": int(len(catalog_ids)),
         "queries": int(len(relevant_counts)),
         "mean_relevant_per_query": float(np.mean(relevant_counts)),
-        "models": {
-            model: {
-                name: float(np.mean(values))
-                for name, values in model_scores.items()
-            }
-            for model, model_scores in scores.items()
+        "models": models,
+        "auc": auc,
+        "ablation": {
+            "context_features": artifact.get("context_features", []),
+            "metric_deltas": deltas,
+            "auc_delta": auc["full"] - auc["ablation"],
+        },
+        "hidden_taste": hidden_taste,
+        "ranker": {
+            "training_rows": int(artifact.get("training_rows", 0)),
+            "training_positive_rate": float(
+                artifact.get("training_positive_rate", float("nan"))
+            ),
+            "features": len(artifact.get("feature_names", [])),
+            "ablation_features": len(
+                artifact.get("ablation_feature_names", [])
+            ),
         },
     }
 
@@ -341,7 +422,7 @@ def write_reports(
     separator = "|---|" + "---|" * (2 * len(K_VALUES))
 
     lines = [
-        f"# Evaluation {REPORT_VERSION} - baselines and taste vectors",
+        f"# Evaluation {REPORT_VERSION} - context-aware ranker",
         "",
         f"- Random seed: {result['random_seed']}",
         f"- Users evaluated: {result['evaluated_users']} "
@@ -368,13 +449,17 @@ def write_reports(
         "",
         "## Models",
         "",
-        "- **Random**: uniform sample of catalog tracks without replacement.",
-        "- **Popularity**: tracks ordered by `track_popularity` (ties by `track_id`).",
-        "- **Taste** (baseline c): stage 1 candidate generation only. A decayed taste "
-        "vector is built from the user's events (positive half-life 30 days, negative "
-        "10 days), split into 1-3 K-means profiles, searched with numpy cosine "
-        "similarity, filtered by the 24-hour replay window and the 30-day dislike "
-        "window, and ranked by best profile similarity. No context and no ranker.",
+        "- **Random** (a): uniform sample of catalog tracks without replacement.",
+        "- **Popularity** (b): tracks ordered by `track_popularity` (ties by `track_id`).",
+        "- **Taste** (c): stage 1 candidate generation only. A decayed taste vector is "
+        "built from the user's events (positive half-life 30 days, negative 10 days), "
+        "split into 1-3 K-means profiles, searched with numpy cosine similarity, "
+        "filtered by the 24-hour replay window and the 30-day dislike window, and "
+        "ranked by best profile similarity. No context and no ranker.",
+        "- **Full** (d): the same stage 1 candidates, re-ranked by the LightGBM "
+        "classifier using context, user, track, session and taste-profile features.",
+        "- **Ablation**: the same ranker trained without the five context features "
+        "(`hour_sin`, `hour_cos`, `weekday`, `is_weekend`, `time_bucket`).",
         "",
         "## Results",
         "",
@@ -389,6 +474,47 @@ def write_reports(
         )
         lines.append(f"| {model.capitalize()} | {cells} |")
 
+    lines += [
+        "",
+        "## Completion prediction (AUC)",
+        "",
+        "| Model | AUC | Test events |",
+        "|---|---|---|",
+        f"| Full | {result['auc']['full']:.4f} | {result['auc']['rows']:,} |",
+        f"| Ablation | {result['auc']['ablation']:.4f} | "
+        f"{result['auc']['rows']:,} |",
+        "",
+        "## Context ablation",
+        "",
+        "Positive values mean the full model is better. Deltas are "
+        "(full - ablation).",
+        "",
+        "| Metric | Delta |",
+        "|---|---|",
+    ]
+    for name, delta in result["ablation"]["metric_deltas"].items():
+        lines.append(f"| {name} | {delta:+.4f} |")
+    lines.append(f"| AUC | {result['ablation']['auc_delta']:+.4f} |")
+
+    hidden = result["hidden_taste"]
+    ranker = result["ranker"]
+    lines += [
+        "",
+        "## Hidden-taste check",
+        "",
+        f"- Users checked: {hidden['users']}",
+        f"- Top-20 recommendations checked: {hidden['recommendations']:,}",
+        f"- Share in the user's true favorite genres: "
+        f"{hidden['favorite_genre_share']:.4f}",
+        "",
+        "## Ranker",
+        "",
+        f"- Training rows: {ranker['training_rows']:,} events",
+        f"- Training positive rate: {ranker['training_positive_rate']:.4f}",
+        f"- Features: {ranker['features']} full, {ranker['ablation_features']} "
+        "without context",
+    ]
+
     text = "\n".join(lines) + "\n"
     md_path.write_text(text, encoding="utf-8")
     return text
@@ -400,10 +526,30 @@ def main() -> None:
         raise FileNotFoundError(
             "Missing evaluation inputs. Run ml/preprocess.py and ml/simulator.py first."
         )
+    if not rec.RANKER_FILE.exists():
+        raise FileNotFoundError(
+            "Missing ranker.joblib. Run `python ml/recommender.py` first."
+        )
+    if not USERS_FILE.exists():
+        raise FileNotFoundError(
+            "Missing sim_users.json. Run ml/simulator.py first."
+        )
 
     events = pd.read_parquet(EVENTS_FILE)
     tracks, vectors, track_index = rec.load_catalog()
-    result = evaluate_baselines(events, tracks, vectors, track_index)
+    artifact = rec.load_ranker()
+    users = json.loads(USERS_FILE.read_text(encoding="utf-8"))["users"]
+    favorite_genres = {
+        str(user["user_id"]): list(user["favorite_genres"]) for user in users
+    }
+    result = evaluate_models(
+        events,
+        tracks,
+        vectors,
+        track_index,
+        artifact,
+        favorite_genres,
+    )
     report = write_reports(result)
 
     print(report)

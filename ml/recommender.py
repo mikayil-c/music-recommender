@@ -747,7 +747,7 @@ def predict_scores(
     else:
         raise KeyError(f"Unknown ranker model: {model_key}")
     model = artifact[model_key]
-    return model.predict_proba(features[columns].to_numpy())[:, 1]
+    return model.predict_proba(features[columns])[:, 1]
 
 
 def train_ranker(
