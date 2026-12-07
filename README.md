@@ -62,33 +62,41 @@ re-running produces byte-identical files. Creates in `data/`:
 
 Also writes `reports/simulator_summary.md` with completion rates per time bucket and archetype.
 
-## Evaluation (v0.4)
-
-```bash
-python ml/evaluate.py
-```
-
-Requires the preprocessing and simulator outputs. Uses seed `42` and writes
-`reports/eval_v0.4.json` and `reports/eval_v0.4.md`.
-
-Protocol: per user, the first 80% of active calendar days are training data and the last
-20% are test data (never a random split). For every test day and time bucket, one query is
-made at the bucket start; relevant tracks are the distinct tracks completed in that bucket.
-Only events strictly before the query are used. The v0.4 report covers three methods:
-uniform random, popularity, and the stage 1 taste-vector model (baseline c). The taste
-model builds decayed taste vectors, splits positive events into 1-3 K-means profiles,
-searches the full catalog with numpy cosine similarity, excludes tracks played in the last
-24 hours or disliked in the last 30 days, and ranks by best profile similarity.
-
-## Candidate generation demo (v0.4)
+## Ranker training (v0.5)
 
 ```bash
 python ml/recommender.py
 ```
 
-Requires the preprocessing and simulator outputs. Prints the top 10 stage 1 candidates for
-the first three simulated users, with their time bucket, number of taste profiles and
-cosine score.
+Requires the preprocessing and simulator outputs. Builds leakage-free features for the
+first 80% of every user's active days (taste-profile similarity, recent completions,
+per-bucket completion rates and decayed signals, user/context means, track metadata and
+session statistics), trains the LightGBM classifier plus a context-free ablation model, and
+writes `data/ranker.joblib` (a dict with both models, the feature order and training
+metadata). The fixed seed is `42`. The script also prints the top 10 full-model tracks for
+the first three simulated users.
+
+## Evaluation (v0.5)
+
+```bash
+python ml/evaluate.py
+```
+
+Requires the preprocessing, simulator and ranker outputs. Uses seed `42` and writes
+`reports/eval_v0.5.json` and `reports/eval_v0.5.md`.
+
+Protocol: per user, the first 80% of active calendar days are training data and the last
+20% are test data (never a random split). For every test day and time bucket, one query is
+made at the bucket start; relevant tracks are the distinct tracks completed in that bucket.
+Only events strictly before the query are used. The v0.5 report covers four methods:
+uniform random (a), popularity (b), the stage 1 taste-vector model only (c), and the full
+two-stage model with the context ranker (d). It also reports ROC-AUC on every test event,
+the context ablation (full ranker versus the same model without context features) and a
+hidden-taste check on 20 users.
+
+The taste model builds decayed taste vectors, splits positive events into 1-3 K-means
+profiles, searches the full catalog with numpy cosine similarity, excludes tracks played in
+the last 24 hours or disliked in the last 30 days, and ranks by best profile similarity.
 
 ## Tests
 
@@ -101,11 +109,11 @@ Tests live in `tests.py` at the repository root and do not require the dataset.
 ## Project layout
 
 ```
-ml/common.py        shared time-context helpers
+ml/common.py        shared time-context and day-split helpers
 ml/preprocess.py    cleaning + feature extraction
 ml/simulator.py     synthetic users and listening histories
-ml/recommender.py   taste vectors, K-means profiles and stage 1 candidates (v0.4)
-ml/evaluate.py      time split, ranking metrics and baselines (v0.3+)
+ml/recommender.py   taste candidates, context features and LightGBM ranker (v0.5)
+ml/evaluate.py      time split, ranking metrics, baselines and ablation (v0.3+)
 backend/main.py     FastAPI app (v0.6)
 mobile/             Flutter app (v0.7)
 tests.py            pytest suite
@@ -124,6 +132,27 @@ git checkout -b restore-v0.1 v0.1   # continue working from it
 Never rewrite history or force-push.
 
 ## Version notes
+
+### v0.5 - Context-aware ranker
+
+- `ml/recommender.py` adds stage 2: leakage-free feature generation, LightGBM training and
+  inference over the 200 stage 1 candidates, plus light and strict ablation models. Saved
+  as `data/ranker.joblib`.
+- 34 features cover context (hour, weekday, weekend, time bucket), user x track history
+  (profile similarity, recent completions, per-bucket and overall completion rates, decayed
+  signals, recency, play count), user x context means and diffs, track metadata and session
+  statistics.
+- `ml/evaluate.py` now evaluates all four methods (random, popularity, taste-only, full),
+  reports ROC-AUC on every test event, hit counts, a light context ablation (5 features
+  removed) and a strict one (all 14 time-of-day/bucket features removed), plus the
+  hidden-taste share for 20 users in `reports/eval_v0.5.md`.
+- Results: full Recall@20 0.0080 / NDCG@20 0.0060 versus popularity 0.0011 / 0.0006 and
+  taste-only 0.0038 / 0.0025. AUC is 0.6959. The light ablation is within noise; the strict
+  ablation drops to Recall@20 0.0054 / NDCG@20 0.0043 and AUC 0.6586, so time/bucket
+  features matter mainly for completion prediction. 98.7% of the top-20 recommendations for
+  the 20 checked users fall in their true favorite genres.
+- Tests cover leakage-free feature rows, day-based training split reuse, bucket-specific
+  completion and early-skip statistics, and session feature resets.
 
 ### v0.4 - Candidate generation
 
