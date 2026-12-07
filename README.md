@@ -62,20 +62,33 @@ re-running produces byte-identical files. Creates in `data/`:
 
 Also writes `reports/simulator_summary.md` with completion rates per time bucket and archetype.
 
-## Evaluation (v0.3)
+## Evaluation (v0.4)
 
 ```bash
 python ml/evaluate.py
 ```
 
 Requires the preprocessing and simulator outputs. Uses seed `42` and writes
-`reports/eval_v0.3.json` and `reports/eval_v0.3.md`.
+`reports/eval_v0.4.json` and `reports/eval_v0.4.md`.
 
 Protocol: per user, the first 80% of active calendar days are training data and the last
 20% are test data (never a random split). For every test day and time bucket, one query is
 made at the bucket start; relevant tracks are the distinct tracks completed in that bucket.
-Only events strictly before the query are used. The v0.3 report covers two baselines:
-uniform random and popularity.
+Only events strictly before the query are used. The v0.4 report covers three methods:
+uniform random, popularity, and the stage 1 taste-vector model (baseline c). The taste
+model builds decayed taste vectors, splits positive events into 1-3 K-means profiles,
+searches the full catalog with numpy cosine similarity, excludes tracks played in the last
+24 hours or disliked in the last 30 days, and ranks by best profile similarity.
+
+## Candidate generation demo (v0.4)
+
+```bash
+python ml/recommender.py
+```
+
+Requires the preprocessing and simulator outputs. Prints the top 10 stage 1 candidates for
+the first three simulated users, with their time bucket, number of taste profiles and
+cosine score.
 
 ## Tests
 
@@ -88,9 +101,11 @@ Tests live in `tests.py` at the repository root and do not require the dataset.
 ## Project layout
 
 ```
+ml/common.py        shared time-context helpers
 ml/preprocess.py    cleaning + feature extraction
 ml/simulator.py     synthetic users and listening histories
-ml/evaluate.py      time split, ranking metrics and baselines (v0.3)
+ml/recommender.py   taste vectors, K-means profiles and stage 1 candidates (v0.4)
+ml/evaluate.py      time split, ranking metrics and baselines (v0.3+)
 backend/main.py     FastAPI app (v0.6)
 mobile/             Flutter app (v0.7)
 tests.py            pytest suite
@@ -109,6 +124,20 @@ git checkout -b restore-v0.1 v0.1   # continue working from it
 Never rewrite history or force-push.
 
 ## Version notes
+
+### v0.4 - Candidate generation
+
+- `ml/recommender.py`: signal weighting with a 30-day half-life for positive events and a
+  10-day half-life for negative events, early skips scoped to their time bucket, a single
+  taste vector, K-means taste profiles (3 clusters at 30+ positive events, 2 at 10-29,
+  otherwise 1), numpy cosine search over the full catalog, and 24-hour recent-play plus
+  30-day dislike exclusions.
+- `python ml/recommender.py` prints the top 10 for the first three simulated users.
+- Evaluation adds baseline (c): taste-vector-only reaches Recall@20 0.0038 / NDCG@20
+  0.0025, versus popularity 0.0011 / 0.0006 and random 0.0006 / 0.0004, in
+  `reports/eval_v0.4.md`.
+- Tests cover signal decay, bucket-scoped early skips, the cluster-count rule, exclusions
+  and candidate deduplication.
 
 ### v0.3 - Evaluation framework and baselines
 

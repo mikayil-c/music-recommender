@@ -16,6 +16,11 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+try:
+    from .common import BUCKET_ORDER, hour_bucket
+except ImportError:  # running as a plain script, e.g. `python ml/simulator.py`
+    from common import BUCKET_ORDER, hour_bucket
+
 RANDOM_SEED = 42
 N_USERS = 200
 SIMULATION_START_DATE = date(2026, 9, 1)
@@ -25,14 +30,6 @@ SESSIONS_PER_DAY = (2, 5)
 SECONDS_BETWEEN_TRACKS = 3
 MIN_SESSION_GAP = timedelta(minutes=30, seconds=1)
 LOCAL_TZ_OFFSET_HOURS = 3
-
-TIME_BUCKETS = {
-    "morning": range(5, 12),
-    "afternoon": range(12, 17),
-    "evening": range(17, 22),
-    "night": tuple(range(22, 24)) + tuple(range(0, 5)),
-}
-BUCKET_ORDER = ["morning", "afternoon", "evening", "night"]
 
 # Time-of-day energy targets per archetype; other dimensions are derived below.
 ARCHETYPE_ENERGY = {
@@ -211,14 +208,6 @@ def prepare_catalog(tracks: pd.DataFrame) -> dict[str, Any]:
         ),
         "size": len(tracks),
     }
-
-
-def hour_bucket(hour: int) -> str:
-    """Map a local hour to its time bucket."""
-    for bucket, hours in TIME_BUCKETS.items():
-        if hour in hours:
-            return bucket
-    raise ValueError(f"Invalid hour: {hour}")
 
 
 def build_user(
