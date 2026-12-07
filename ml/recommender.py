@@ -55,46 +55,31 @@ def decayed_weight(signal: float, age_days: float) -> float:
 
 
 def event_signals(events: pd.DataFrame, bucket: str | None = None) -> np.ndarray:
-    """Return the raw signal value of every event, before time decay.
-
-    A strong negative early skip only counts for the time bucket in which it
-    happened. If `bucket` is None, early skips count for every bucket.
-    """
+    """Raw signal value of every event, before time decay."""
     if len(events) == 0:
-        return np.zeros(0, dtype=np.float64)
+        return np.zeros(0)
 
-    actions = events["action"].to_numpy()
-    ratios = events["completion_ratio"].to_numpy(dtype=np.float64)
-    listened_ms = events["listened_ms"].to_numpy(dtype=np.float64)
-    signals = np.zeros(len(events), dtype=np.float64)
+    action = events["action"].to_numpy()
+    ratio = events["completion_ratio"].to_numpy(dtype=float)
+    ms = events["listened_ms"].to_numpy(dtype=float)
 
-    strong_positive = np.isin(actions, ["like", "replay"])
-    dislike = (actions == "dislike") & ~strong_positive
-    completed = (ratios >= COMPLETION_THRESHOLD) & ~strong_positive & ~dislike
-    signals[strong_positive] = SIGNAL_LIKE
-    signals[dislike] = SIGNAL_DISLIKE
-    signals[completed] = SIGNAL_COMPLETE
+    is_skip = action == "skip"
+    early_skip = is_skip & (ms < EARLY_SKIP_MS)
+    if bucket is not None:  # early skips only count inside their own bucket
+        hours = pd.to_datetime(events["started_at"]).dt.hour
+        early_skip &= hours.map(common.hour_bucket).to_numpy() == bucket
 
-    early_skip = (actions == "skip") & (listened_ms < EARLY_SKIP_MS) & (signals == 0)
-    if bucket is not None:
-        event_buckets = pd.to_datetime(events["started_at"]).dt.hour.map(common.hour_bucket)
-        early_skip &= event_buckets.to_numpy() == bucket
-    signals[early_skip] = SIGNAL_EARLY_SKIP
+    lo, hi = WEAK_SKIP_RATIO_RANGE
+    weak_skip = is_skip & ((ms > WEAK_SKIP_MS) | ((ratio >= lo) & (ratio < hi)))
 
-    weak_skip = (
-        (actions == "skip")
-        & ~early_skip
-        & (signals == 0)
-        & (
-            (listened_ms > WEAK_SKIP_MS)
-            | (
-                (ratios >= WEAK_SKIP_RATIO_RANGE[0])
-                & (ratios < WEAK_SKIP_RATIO_RANGE[1])
-            )
-        )
+    # The first condition that is true wins, so the order is the priority.
+    return np.select(
+        [np.isin(action, ["like", "replay"]), action == "dislike",
+         ratio >= COMPLETION_THRESHOLD, early_skip, weak_skip],
+        [SIGNAL_LIKE, SIGNAL_DISLIKE, SIGNAL_COMPLETE,
+         SIGNAL_EARLY_SKIP, SIGNAL_WEAK_SKIP],
+        default=0.0,
     )
-    signals[weak_skip] = SIGNAL_WEAK_SKIP
-    return signals
 
 
 def event_weights(
@@ -233,21 +218,19 @@ def select_candidate_rows(
 
     scores = vectors @ profiles.T
     if excluded_rows:
-        scores[np.fromiter(excluded_rows, dtype=np.int64), :] = -np.inf
+        scores[list(excluded_rows)] = -np.inf
 
     selected: list[int] = []
     seen: set[int] = set()
+
     for profile_number in range(profiles.shape[0]):
         profile_scores = scores[:, profile_number]
-        allowed = int(np.isfinite(profile_scores).sum())
-        if allowed == 0:
+        choosable = int(np.isfinite(profile_scores).sum())
+        if choosable == 0:
             continue
-        take = min(per_profile, allowed)
-        if take == allowed:
-            top = np.flatnonzero(np.isfinite(profile_scores))
-        else:
-            top = np.argpartition(profile_scores, -take)[-take:]
-        top = top[np.argsort(-profile_scores[top], kind="mergesort")]
+        take = min(per_profile, choosable)
+        order = np.argsort(-profile_scores, kind="mergesort")
+        top = order[:take]
         for row in top:
             row_number = int(row)
             if row_number not in seen:
