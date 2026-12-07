@@ -496,3 +496,171 @@ def test_candidate_selection_deduplicates_and_excludes() -> None:
     )
 
     assert selected == [1, 4, 3, 2]
+
+
+def make_ranker_catalog() -> tuple[pd.DataFrame, np.ndarray, dict[str, int]]:
+    """Four tracks with the columns the ranker features need."""
+    tracks = pd.DataFrame(
+        {
+            "track_id": ["a", "b", "c", "d"],
+            "danceability": [0.2, 0.8, 0.5, 0.4],
+            "energy": [0.9, 0.2, 0.6, 0.5],
+            "valence": [0.7, 0.3, 0.5, 0.6],
+            "acousticness": [0.1, 0.8, 0.4, 0.3],
+            "speechiness": [0.05, 0.06, 0.07, 0.08],
+            "instrumentalness": [0.0, 0.1, 0.2, 0.3],
+            "tempo": [120.0, 90.0, 110.0, 100.0],
+            "loudness": [-5.0, -10.0, -7.0, -8.0],
+            "track_popularity": [80, 40, 60, 50],
+            "genre_id": [0, 1, 0, 1],
+            "subgenre_id": [0, 1, 2, 3],
+        }
+    )
+    vectors = np.eye(4, dtype=np.float32)
+    track_index = {"a": 0, "b": 1, "c": 2, "d": 3}
+    return tracks, vectors, track_index
+
+
+def make_ranker_events() -> pd.DataFrame:
+    """Three chronological events for one user."""
+    return pd.DataFrame(
+        {
+            "event_id": ["e1", "e2", "e3"],
+            "user_id": ["u1", "u1", "u1"],
+            "track_id": ["a", "b", "c"],
+            "started_at": [
+                "2026-09-01T06:00:00+03:00",
+                "2026-09-01T13:00:00+03:00",
+                "2026-09-01T20:00:00+03:00",
+            ],
+            "listened_ms": [180_000, 160_000, 60_000],
+            "completion_ratio": [0.9, 0.8, 0.3],
+            "action": ["play", "play", "skip"],
+            "session_id": ["s1", "s2", "s3"],
+        }
+    )
+
+
+def test_ranker_feature_generation_does_not_use_future_events() -> None:
+    tracks, vectors, track_index = make_ranker_catalog()
+    events = make_ranker_events()
+    mask = pd.Series([True, False, False], index=events.index)
+
+    before = rec.generate_event_features(
+        events, tracks, vectors, track_index, mask
+    )
+
+    future_event = pd.DataFrame(
+        {
+            "event_id": ["e4"],
+            "user_id": ["u1"],
+            "track_id": ["d"],
+            "started_at": ["2026-09-02T06:00:00+03:00"],
+            "listened_ms": [200_000],
+            "completion_ratio": [1.0],
+            "action": ["play"],
+            "session_id": ["s4"],
+        }
+    )
+    extended = pd.concat([events, future_event], ignore_index=True)
+    extended_mask = pd.Series([True, False, False, False], index=extended.index)
+    after = rec.generate_event_features(
+        extended, tracks, vectors, track_index, extended_mask
+    )
+
+    pd.testing.assert_frame_equal(before, after)
+    first = before.iloc[0]
+    assert first["play_count"] == 0.0
+    assert first["days_since_last_play"] == rec.UNSEEN_DAYS
+    assert first["profile_similarity"] == 0.0
+
+
+def test_track_completion_rates_are_bucket_specific() -> None:
+    tracks, vectors, _ = make_ranker_catalog()
+    state = rec.UserFeatureState(tracks, vectors)
+    morning = pd.Timestamp("2026-09-01T06:00:00+03:00")
+    evening = pd.Timestamp("2026-09-01T20:00:00+03:00")
+    query = pd.Timestamp("2026-09-02T02:00:00+03:00")
+    profiles = np.empty((0, vectors.shape[1]))
+
+    state.update(0, morning, "morning", "play", 0.9, 180_000, "s1")
+    state.update(0, evening, "evening", "skip", 0.5, 60_000, "s2")
+
+    morning_rate = state.features(0, query, "morning", profiles)[
+        rec.FEATURE_NAMES.index("track_bucket_completion_rate")
+    ]
+    evening_rate = state.features(0, query, "evening", profiles)[
+        rec.FEATURE_NAMES.index("track_bucket_completion_rate")
+    ]
+    night_rate = state.features(0, query, "night", profiles)[
+        rec.FEATURE_NAMES.index("track_bucket_completion_rate")
+    ]
+    overall_rate = state.features(0, query, "morning", profiles)[
+        rec.FEATURE_NAMES.index("track_completion_rate")
+    ]
+
+    assert np.isclose(morning_rate, 2.0 / 3.0)
+    assert np.isclose(evening_rate, 1.0 / 3.0)
+    assert np.isclose(night_rate, 0.5)
+    assert np.isclose(overall_rate, 0.5)
+
+
+def test_early_skip_negative_weight_is_bucket_specific() -> None:
+    tracks, vectors, _ = make_ranker_catalog()
+    state = rec.UserFeatureState(tracks, vectors)
+    morning = pd.Timestamp("2026-09-01T06:00:00+03:00")
+    query = pd.Timestamp("2026-09-01T13:00:00+03:00")
+    profiles = np.empty((0, vectors.shape[1]))
+
+    state.update(1, morning, "morning", "skip", 0.02, 3_000, "s1")
+
+    morning_weight = state.features(1, query, "morning", profiles)[
+        rec.FEATURE_NAMES.index("track_negative_weight")
+    ]
+    evening_weight = state.features(1, query, "evening", profiles)[
+        rec.FEATURE_NAMES.index("track_negative_weight")
+    ]
+
+    assert morning_weight < -0.9
+    assert evening_weight == 0.0
+
+
+def test_session_features_reset_between_sessions() -> None:
+    tracks, vectors, _ = make_ranker_catalog()
+    state = rec.UserFeatureState(tracks, vectors)
+    morning = pd.Timestamp("2026-09-01T06:00:00+03:00")
+    profiles = np.empty((0, vectors.shape[1]))
+
+    state.update(0, morning, "morning", "skip", 0.2, 10_000, "s1")
+    state.update(
+        1,
+        morning + pd.Timedelta(minutes=1),
+        "morning",
+        "skip",
+        0.2,
+        10_000,
+        "s1",
+    )
+
+    same_session = state.features(2, morning, "morning", profiles, "s1")
+    other_session = state.features(2, morning, "morning", profiles, "s2")
+    skip_index = rec.FEATURE_NAMES.index("session_skip_count")
+
+    assert same_session[skip_index] == 2.0
+    assert other_session[skip_index] == 0.0
+
+
+def test_ranker_feature_sets_match_the_model_contract() -> None:
+    assert len(rec.FEATURE_NAMES) == 34
+    assert len(rec.ABLATION_FEATURES) == 29
+    assert rec.ABLATION_FEATURES == [
+        name for name in rec.FEATURE_NAMES if name not in rec.CONTEXT_FEATURES
+    ]
+    assert rec.completed_labels(
+        pd.DataFrame(
+            {
+                "completion_ratio": [0.79, 0.8, 0.1, 0.1],
+                "action": ["play", "play", "like", "skip"],
+            }
+        )
+    ).tolist() == [0, 1, 1, 0]
