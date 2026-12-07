@@ -136,19 +136,21 @@ Never rewrite history or force-push.
 ### v0.5 - Context-aware ranker
 
 - `ml/recommender.py` adds stage 2: leakage-free feature generation, LightGBM training and
-  inference over the 200 stage 1 candidates, plus a context-free ablation model. Saved as
-  `data/ranker.joblib`.
+  inference over the 200 stage 1 candidates, plus light and strict ablation models. Saved
+  as `data/ranker.joblib`.
 - 34 features cover context (hour, weekday, weekend, time bucket), user x track history
   (profile similarity, recent completions, per-bucket and overall completion rates, decayed
   signals, recency, play count), user x context means and diffs, track metadata and session
   statistics.
 - `ml/evaluate.py` now evaluates all four methods (random, popularity, taste-only, full),
-  reports ROC-AUC on every test event, the context ablation and the hidden-taste share for
-  20 users in `reports/eval_v0.5.md`.
+  reports ROC-AUC on every test event, hit counts, a light context ablation (5 features
+  removed) and a strict one (all 14 time-of-day/bucket features removed), plus the
+  hidden-taste share for 20 users in `reports/eval_v0.5.md`.
 - Results: full Recall@20 0.0080 / NDCG@20 0.0060 versus popularity 0.0011 / 0.0006 and
-  taste-only 0.0038 / 0.0025. AUC is 0.6959. The context features add +0.0005 Recall@20
-  and +0.0002 NDCG@20 over the ablation, with AUC essentially unchanged (-0.0002). 98.7%
-  of the top-20 recommendations for the 20 checked users fall in their true favorite genres.
+  taste-only 0.0038 / 0.0025. AUC is 0.6959. The light ablation is within noise; the strict
+  ablation drops to Recall@20 0.0054 / NDCG@20 0.0043 and AUC 0.6586, so time/bucket
+  features matter mainly for completion prediction. 98.7% of the top-20 recommendations for
+  the 20 checked users fall in their true favorite genres.
 - Tests cover leakage-free feature rows, day-based training split reuse, bucket-specific
   completion and early-skip statistics, and session feature resets.
 

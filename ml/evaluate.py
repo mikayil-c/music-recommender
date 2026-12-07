@@ -47,6 +47,13 @@ JSON_REPORT = REPORTS_DIR / f"eval_{REPORT_VERSION}.json"
 MD_REPORT = REPORTS_DIR / f"eval_{REPORT_VERSION}.md"
 
 
+def hits_at_k(
+    recommended: Sequence[str], relevant: Iterable[str], k: int
+) -> int:
+    """Absolute number of relevant tracks found in the first k recommendations."""
+    return len(set(recommended[:k]) & set(relevant))
+
+
 def recall_at_k(
     recommended: Sequence[str], relevant: Iterable[str], k: int
 ) -> float:
@@ -54,8 +61,7 @@ def recall_at_k(
     relevant_set = set(relevant)
     if not relevant_set:
         return 0.0
-    hits = len(set(recommended[:k]) & relevant_set)
-    return hits / len(relevant_set)
+    return hits_at_k(recommended, relevant_set, k) / len(relevant_set)
 
 
 def ndcg_at_k(
@@ -205,10 +211,14 @@ def score_test_events(
     labels = rec.completed_labels(events.loc[features.index])
     full_scores = rec.predict_scores(artifact, features, "model")
     ablation_scores = rec.predict_scores(artifact, features, "ablation_model")
+    strict_scores = rec.predict_scores(
+        artifact, features, "strict_ablation_model"
+    )
     return {
         "rows": int(len(features)),
         "full": float(roc_auc(labels, full_scores)),
         "ablation": float(roc_auc(labels, ablation_scores)),
+        "strict": float(roc_auc(labels, strict_scores)),
     }
 
 
@@ -228,6 +238,11 @@ def evaluate_models(
     if artifact.get("ablation_model") is None:
         raise ValueError(
             "Ranker artifact has no ablation model. Run `python ml/recommender.py`."
+        )
+    if artifact.get("strict_ablation_model") is None:
+        raise ValueError(
+            "Ranker artifact has no strict ablation model. "
+            "Run `python ml/recommender.py`."
         )
 
     events = events.copy()
@@ -259,9 +274,20 @@ def evaluate_models(
     metric_names = [
         f"{metric}@{k}" for metric in ("recall", "ndcg") for k in K_VALUES
     ]
-    model_names = ("random", "popularity", "taste", "full", "ablation")
+    hit_names = [f"recall@{k}" for k in K_VALUES]
+    model_names = (
+        "random",
+        "popularity",
+        "taste",
+        "full",
+        "ablation",
+        "strict",
+    )
     scores: dict[str, dict[str, list[float]]] = {
         model: {name: [] for name in metric_names} for model in model_names
+    }
+    hit_counts: dict[str, dict[str, int]] = {
+        model: {name: 0 for name in hit_names} for model in model_names
     }
     relevant_counts: list[int] = []
     hidden_hits = 0
@@ -321,13 +347,21 @@ def evaluate_models(
                 query_time,
                 bucket,
                 limit=MAX_K,
-                model_keys=("model", "ablation_model"),
+                model_keys=(
+                    "model",
+                    "ablation_model",
+                    "strict_ablation_model",
+                ),
             )
             recommendations["full"] = [
                 track_id for track_id, _ in ranker_lists["model"]
             ]
             recommendations["ablation"] = [
                 track_id for track_id, _ in ranker_lists["ablation_model"]
+            ]
+            recommendations["strict"] = [
+                track_id
+                for track_id, _ in ranker_lists["strict_ablation_model"]
             ]
 
             relevant_counts.append(len(relevant))
@@ -338,6 +372,9 @@ def evaluate_models(
                     )
                     scores[model][f"ndcg@{k}"].append(
                         ndcg_at_k(ranked, relevant, k)
+                    )
+                    hit_counts[model][f"recall@{k}"] += hits_at_k(
+                        ranked, relevant, k
                     )
 
             if user_id in taste_users and favorite:
@@ -364,6 +401,10 @@ def evaluate_models(
         name: models["full"][name] - models["ablation"][name]
         for name in metric_names
     }
+    strict_deltas = {
+        name: models["full"][name] - models["strict"][name]
+        for name in metric_names
+    }
     hidden_taste = {
         "users": len(taste_users),
         "recommendations": int(hidden_recommendations),
@@ -385,12 +426,19 @@ def evaluate_models(
         "catalog_size": int(len(catalog_ids)),
         "queries": int(len(relevant_counts)),
         "mean_relevant_per_query": float(np.mean(relevant_counts)),
+        "relevant_tracks": int(sum(relevant_counts)),
         "models": models,
+        "hit_counts": hit_counts,
         "auc": auc,
         "ablation": {
             "context_features": artifact.get("context_features", []),
             "metric_deltas": deltas,
             "auc_delta": auc["full"] - auc["ablation"],
+        },
+        "strict_ablation": {
+            "context_features": artifact.get("strict_context_features", []),
+            "metric_deltas": strict_deltas,
+            "auc_delta": auc["full"] - auc["strict"],
         },
         "hidden_taste": hidden_taste,
         "ranker": {
@@ -401,6 +449,9 @@ def evaluate_models(
             "features": len(artifact.get("feature_names", [])),
             "ablation_features": len(
                 artifact.get("ablation_feature_names", [])
+            ),
+            "strict_ablation_features": len(
+                artifact.get("strict_ablation_feature_names", [])
             ),
         },
     }
@@ -413,13 +464,16 @@ def write_reports(
     json_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
+    strict_removed = ", ".join(
+        f"`{name}`" for name in result["strict_ablation"]["context_features"]
+    )
     metric_labels = {"recall": "Recall", "ndcg": "NDCG"}
     header = "| Model | " + " | ".join(
         f"{metric_labels[metric]}@{k}"
         for metric in ("recall", "ndcg")
         for k in K_VALUES
-    ) + " |"
-    separator = "|---|" + "---|" * (2 * len(K_VALUES))
+    ) + " | Hits@10 | Hits@20 |"
+    separator = "|---|" + "---|" * (2 * len(K_VALUES)) + "---|---|"
 
     lines = [
         f"# Evaluation {REPORT_VERSION} - context-aware ranker",
@@ -431,6 +485,7 @@ def write_reports(
         f"- Events: {result['train_events']:,} train, {result['test_events']:,} test",
         f"- Queries: {result['queries']:,}",
         f"- Mean relevant tracks per query: {result['mean_relevant_per_query']:.2f}",
+        f"- Relevant tracks across queries: {result['relevant_tracks']:,}",
         f"- Catalog size: {result['catalog_size']:,} tracks",
         "",
         "## Protocol",
@@ -458,10 +513,15 @@ def write_reports(
         "ranked by best profile similarity. No context and no ranker.",
         "- **Full** (d): the same stage 1 candidates, re-ranked by the LightGBM "
         "classifier using context, user, track, session and taste-profile features.",
-        "- **Ablation**: the same ranker trained without the five context features "
-        "(`hour_sin`, `hour_cos`, `weekday`, `is_weekend`, `time_bucket`).",
+        "- **Light ablation**: the same ranker trained without the five context "
+        "features (`hour_sin`, `hour_cos`, `weekday`, `is_weekend`, `time_bucket`).",
+        f"- **Strict ablation**: the same ranker trained without these 14 time/bucket "
+        f"features: {strict_removed} (20 features left).",
         "",
         "## Results",
+        "",
+        "Hits are the absolute numbers of relevant tracks found across all queries; "
+        "the same queries are used for every model.",
         "",
         header,
         separator,
@@ -472,7 +532,11 @@ def write_reports(
             for metric in ("recall", "ndcg")
             for k in K_VALUES
         )
-        lines.append(f"| {model.capitalize()} | {cells} |")
+        hits = result["hit_counts"][model]
+        lines.append(
+            f"| {model.capitalize()} | {cells} | "
+            f"{hits['recall@10']:,} | {hits['recall@20']:,} |"
+        )
 
     lines += [
         "",
@@ -481,7 +545,9 @@ def write_reports(
         "| Model | AUC | Test events |",
         "|---|---|---|",
         f"| Full | {result['auc']['full']:.4f} | {result['auc']['rows']:,} |",
-        f"| Ablation | {result['auc']['ablation']:.4f} | "
+        f"| Light ablation | {result['auc']['ablation']:.4f} | "
+        f"{result['auc']['rows']:,} |",
+        f"| Strict ablation | {result['auc']['strict']:.4f} | "
         f"{result['auc']['rows']:,} |",
         "",
         "## Context ablation",
@@ -489,12 +555,16 @@ def write_reports(
         "Positive values mean the full model is better. Deltas are "
         "(full - ablation).",
         "",
-        "| Metric | Delta |",
-        "|---|---|",
+        "| Metric | Light delta | Strict delta |",
+        "|---|---|---|",
     ]
     for name, delta in result["ablation"]["metric_deltas"].items():
-        lines.append(f"| {name} | {delta:+.4f} |")
-    lines.append(f"| AUC | {result['ablation']['auc_delta']:+.4f} |")
+        strict_delta = result["strict_ablation"]["metric_deltas"][name]
+        lines.append(f"| {name} | {delta:+.4f} | {strict_delta:+.4f} |")
+    lines.append(
+        f"| AUC | {result['ablation']['auc_delta']:+.4f} | "
+        f"{result['strict_ablation']['auc_delta']:+.4f} |"
+    )
 
     hidden = result["hidden_taste"]
     ranker = result["ranker"]
@@ -512,7 +582,7 @@ def write_reports(
         f"- Training rows: {ranker['training_rows']:,} events",
         f"- Training positive rate: {ranker['training_positive_rate']:.4f}",
         f"- Features: {ranker['features']} full, {ranker['ablation_features']} "
-        "without context",
+        f"light ablation, {ranker['strict_ablation_features']} strict ablation",
     ]
 
     text = "\n".join(lines) + "\n"

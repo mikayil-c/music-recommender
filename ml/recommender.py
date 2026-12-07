@@ -100,6 +100,19 @@ FEATURE_NAMES = [
 ABLATION_FEATURES = [
     name for name in FEATURE_NAMES if name not in CONTEXT_FEATURES
 ]
+STRICT_CONTEXT_FEATURES = [
+    *CONTEXT_FEATURES,
+    "track_bucket_completion_rate",
+    *USER_CONTEXT_FEATURES,
+]
+STRICT_ABLATION_FEATURES = [
+    name for name in FEATURE_NAMES if name not in STRICT_CONTEXT_FEATURES
+]
+MODEL_FEATURE_KEYS = {
+    "model": "feature_names",
+    "ablation_model": "ablation_feature_names",
+    "strict_ablation_model": "strict_ablation_feature_names",
+}
 
 BUCKET_INDEX = {bucket: index for index, bucket in enumerate(common.BUCKET_ORDER)}
 
@@ -740,12 +753,10 @@ def predict_scores(
     model_key: str = "model",
 ) -> np.ndarray:
     """Probability that the user completes each row, from a saved artifact."""
-    if model_key == "model":
-        columns = artifact["feature_names"]
-    elif model_key == "ablation_model":
-        columns = artifact["ablation_feature_names"]
-    else:
+    feature_key = MODEL_FEATURE_KEYS.get(model_key)
+    if feature_key is None:
         raise KeyError(f"Unknown ranker model: {model_key}")
+    columns = artifact[feature_key]
     model = artifact[model_key]
     return model.predict_proba(features[columns])[:, 1]
 
@@ -768,13 +779,18 @@ def train_ranker(
     model.fit(features[FEATURE_NAMES], labels)
     ablation_model = LGBMClassifier(**RANKER_PARAMS)
     ablation_model.fit(features[ABLATION_FEATURES], labels)
+    strict_ablation_model = LGBMClassifier(**RANKER_PARAMS)
+    strict_ablation_model.fit(features[STRICT_ABLATION_FEATURES], labels)
 
     artifact = {
         "model": model,
         "ablation_model": ablation_model,
+        "strict_ablation_model": strict_ablation_model,
         "feature_names": FEATURE_NAMES,
         "ablation_feature_names": ABLATION_FEATURES,
+        "strict_ablation_feature_names": STRICT_ABLATION_FEATURES,
         "context_features": CONTEXT_FEATURES,
+        "strict_context_features": STRICT_CONTEXT_FEATURES,
         "random_seed": RANDOM_SEED,
         "training_rows": int(len(features)),
         "training_positive_rate": float(np.mean(labels)),
@@ -796,9 +812,12 @@ def load_ranker(path: Path = RANKER_FILE) -> dict:
     return {
         "model": artifact,
         "ablation_model": None,
+        "strict_ablation_model": None,
         "feature_names": FEATURE_NAMES,
         "ablation_feature_names": ABLATION_FEATURES,
+        "strict_ablation_feature_names": STRICT_ABLATION_FEATURES,
         "context_features": CONTEXT_FEATURES,
+        "strict_context_features": STRICT_CONTEXT_FEATURES,
     }
 
 
@@ -1024,7 +1043,10 @@ def main() -> None:
         f"Trained ranker on {len(features):,} events "
         f"({np.mean(labels):.3f} positive) with {len(features.columns)} features."
     )
-    print(f"Context ablation uses {len(artifact['ablation_feature_names'])} features.")
+    print(f"Light ablation uses {len(artifact['ablation_feature_names'])} features.")
+    print(
+        f"Strict ablation uses {len(artifact['strict_ablation_feature_names'])} features."
+    )
     print(f"Wrote {RANKER_FILE.relative_to(ROOT).as_posix()}")
     demo(artifact)
 

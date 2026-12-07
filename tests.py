@@ -650,12 +650,37 @@ def test_session_features_reset_between_sessions() -> None:
     assert other_session[skip_index] == 0.0
 
 
+def test_hits_at_k_hand_computed() -> None:
+    recommended = ["a", "b", "c"]
+    relevant = {"b", "d"}
+
+    assert ev.hits_at_k(recommended, relevant, 1) == 0
+    assert ev.hits_at_k(recommended, relevant, 2) == 1
+    assert ev.hits_at_k(["d", "b", "a"], relevant, 2) == 2
+
+
 def test_ranker_feature_sets_match_the_model_contract() -> None:
     assert len(rec.FEATURE_NAMES) == 34
     assert len(rec.ABLATION_FEATURES) == 29
+    assert len(rec.STRICT_ABLATION_FEATURES) == 20
     assert rec.ABLATION_FEATURES == [
         name for name in rec.FEATURE_NAMES if name not in rec.CONTEXT_FEATURES
     ]
+    assert rec.STRICT_ABLATION_FEATURES == [
+        name
+        for name in rec.FEATURE_NAMES
+        if name not in rec.STRICT_CONTEXT_FEATURES
+    ]
+    time_features = {
+        "hour_sin",
+        "hour_cos",
+        "weekday",
+        "is_weekend",
+        "time_bucket",
+        "track_bucket_completion_rate",
+        *rec.USER_CONTEXT_FEATURES,
+    }
+    assert time_features.isdisjoint(rec.STRICT_ABLATION_FEATURES)
     assert rec.completed_labels(
         pd.DataFrame(
             {
