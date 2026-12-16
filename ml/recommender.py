@@ -41,6 +41,20 @@ CANDIDATE_COUNT = 200
 RECENT_PLAY_WINDOW = pd.Timedelta(hours=24)
 DISLIKE_WINDOW = pd.Timedelta(days=30)
 
+COLD_START_MIN_EVENTS = 20
+COLD_START_TOP_PER_GENRE = 30
+EXPLORATION_SHARE = 0.15
+EXPLORATION_MIN_LIMIT = 5
+EXPLORATION_MIN_SLOTS = 1
+EXPLORATION_TOP_GENRES = 3
+SESSION_ADAPTATION_WINDOW = 5
+SESSION_NEGATIVE_THRESHOLD = 3
+SESSION_COMPLETED_WINDOW = 5
+SESSION_SKIPPED_WINDOW = 3
+SESSION_SIMILARITY_LIMIT = 0.9
+SESSION_RANKER_WEIGHT = 0.7
+SESSION_VECTOR_WEIGHT = 0.3
+
 RANKER_PARAMS = {
     "n_estimators": 300,
     "learning_rate": 0.05,
@@ -967,6 +981,357 @@ def recommend_taste_only(
 
     track_ids = tracks["track_id"].to_numpy()
     return [(str(track_ids[row]), score) for row, score in ranked[:limit]]
+
+
+def history_before(events: pd.DataFrame, now: pd.Timestamp) -> pd.DataFrame:
+    """Events strictly before `now`, sorted chronologically."""
+    if len(events) == 0:
+        return events.copy()
+    now = pd.Timestamp(now)
+    timestamps = pd.to_datetime(events["started_at"])
+    history = events.loc[timestamps < now].copy()
+    if len(history) == 0:
+        return history
+    history["started_at"] = pd.to_datetime(history["started_at"])
+    sort_columns = (
+        ["started_at", "event_id"] if "event_id" in history.columns else ["started_at"]
+    )
+    return history.sort_values(sort_columns, kind="mergesort")
+
+
+def completion_mask(events: pd.DataFrame) -> np.ndarray:
+    """Boolean completion target for each event."""
+    if len(events) == 0:
+        return np.zeros(0, dtype=bool)
+    return completed_labels(events).astype(bool)
+
+
+def apply_session_adaptation(
+    rows: list[int],
+    scores: np.ndarray,
+    history: pd.DataFrame,
+    vectors: np.ndarray,
+    track_index: dict[str, int],
+    session_id: str | None,
+) -> tuple[list[int], np.ndarray]:
+    """Session adaptation extra layer from PLAN section 7.
+
+    When at least 3 of the last 5 events in the current session are negative,
+    re-rank candidates using the completed tracks of the session and remove
+    candidates too similar to recently skipped tracks.
+    """
+    rows = list(rows)
+    scores = np.asarray(scores, dtype=np.float64)
+    if session_id is None or not rows or len(history) == 0:
+        return rows, scores
+
+    session_events = history.loc[
+        history["session_id"].astype(str) == str(session_id)
+    ]
+    if len(session_events) == 0:
+        return rows, scores
+
+    recent_events = session_events.tail(SESSION_ADAPTATION_WINDOW)
+    negative_count = int(np.sum(event_signals(recent_events) < 0))
+    if negative_count < SESSION_NEGATIVE_THRESHOLD:
+        return rows, scores
+
+    completed_events = session_events.loc[completion_mask(session_events)]
+    completed_events = completed_events.tail(SESSION_COMPLETED_WINDOW)
+    completed_rows = [
+        track_index[str(track_id)]
+        for track_id in completed_events["track_id"]
+        if str(track_id) in track_index
+    ]
+    if completed_rows:
+        session_vector = normalize_vector(
+            vectors[completed_rows].astype(np.float64).sum(axis=0)
+        )
+        if np.any(session_vector):
+            similarity = vectors[rows].astype(np.float64) @ session_vector
+            scores = (
+                SESSION_RANKER_WEIGHT * scores + SESSION_VECTOR_WEIGHT * similarity
+            )
+
+    skipped_events = session_events.loc[session_events["action"] == "skip"]
+    skipped_events = skipped_events.tail(SESSION_SKIPPED_WINDOW)
+    skipped_rows = [
+        track_index[str(track_id)]
+        for track_id in skipped_events["track_id"]
+        if str(track_id) in track_index
+    ]
+    if skipped_rows:
+        similarities = (
+            vectors[rows].astype(np.float64)
+            @ vectors[skipped_rows].astype(np.float64).T
+        )
+        keep = ~np.any(similarities > SESSION_SIMILARITY_LIMIT, axis=1)
+        rows = [row for row, keep_row in zip(rows, keep) if keep_row]
+        scores = scores[keep]
+
+    if not rows:
+        return [], np.zeros(0, dtype=np.float64)
+    order = np.argsort(-scores, kind="mergesort")
+    return [rows[position] for position in order], scores[order]
+
+
+def user_top_genres(
+    history: pd.DataFrame,
+    tracks: pd.DataFrame,
+    now: pd.Timestamp,
+    top_n: int = EXPLORATION_TOP_GENRES,
+) -> set[str]:
+    """Top genres by decayed positive signal weight in a user's history."""
+    if len(history) == 0:
+        return set()
+    weights = event_weights(history, pd.Timestamp(now))
+    frame = pd.DataFrame(
+        {
+            "track_id": history["track_id"].astype(str).to_numpy(),
+            "weight": weights,
+        }
+    )
+    frame = frame.loc[frame["weight"] > 0.0]
+    if len(frame) == 0:
+        return set()
+    genres_by_track = tracks.set_index("track_id")["playlist_genre"]
+    frame["genre"] = frame["track_id"].map(genres_by_track)
+    totals = frame.dropna(subset=["genre"]).groupby("genre")["weight"].sum()
+    ordered = sorted(totals.items(), key=lambda item: (-float(item[1]), str(item[0])))
+    return {str(genre) for genre, _ in ordered[:top_n]}
+
+
+def exploration_slots(limit: int) -> int:
+    """Number of final-list slots replaced by exploration tracks."""
+    if limit <= 0:
+        return 0
+    slots = int(math.floor(limit * EXPLORATION_SHARE + 0.5))
+    if limit >= EXPLORATION_MIN_LIMIT:
+        slots = max(slots, EXPLORATION_MIN_SLOTS)
+    return min(slots, limit)
+
+
+def select_exploration_rows(
+    tracks: pd.DataFrame,
+    excluded_rows: set[int],
+    top_genres: set[str],
+    count: int,
+    rng: np.random.Generator,
+) -> list[int]:
+    """Random exploration tracks from other genres, weighted by popularity."""
+    if count <= 0 or len(tracks) == 0:
+        return []
+
+    genres = tracks["playlist_genre"].astype(str).to_numpy()
+    eligible = np.ones(len(tracks), dtype=bool)
+    if top_genres:
+        eligible &= ~np.isin(genres, list(top_genres))
+    if excluded_rows:
+        excluded = [
+            row for row in excluded_rows if 0 <= row < len(tracks)
+        ]
+        if excluded:
+            eligible[excluded] = False
+
+    rows = np.flatnonzero(eligible)
+    if len(rows) == 0:
+        return []
+    take = min(count, len(rows))
+    weights = tracks["track_popularity"].to_numpy(dtype=np.float64)[rows]
+    weights = np.clip(weights, 0.0, None)
+    total = float(weights.sum())
+    if total <= 0.0:
+        weights = np.ones(len(rows), dtype=np.float64)
+        total = float(weights.sum())
+    picked = rng.choice(rows, size=take, replace=False, p=weights / total)
+    return [int(row) for row in picked]
+
+
+def apply_exploration(
+    ranked_rows: list[int],
+    ranked_scores: list[float] | np.ndarray,
+    tracks: pd.DataFrame,
+    top_genres: set[str],
+    limit: int,
+    seed: int | None = None,
+    extra_excluded_rows: set[int] | None = None,
+) -> list[tuple[int, float, bool]]:
+    """Replace trailing slots with exploration tracks from other genres."""
+    if limit <= 0:
+        return []
+    rng = np.random.default_rng(seed) if seed is not None else np.random.default_rng()
+    slots = exploration_slots(limit)
+    base_count = max(limit - slots, 0)
+    ranked = [
+        (int(row), float(score))
+        for row, score in zip(ranked_rows, ranked_scores)
+    ]
+    base = ranked[:base_count]
+    excluded = {row for row, _ in base}
+    if extra_excluded_rows:
+        excluded.update(extra_excluded_rows)
+    explore_rows = select_exploration_rows(
+        tracks, excluded, top_genres, slots, rng
+    )
+
+    popularity = tracks["track_popularity"].to_numpy(dtype=np.float64)
+    result = [(row, score, False) for row, score in base]
+    for row in explore_rows:
+        result.append((row, float(popularity[row]) / 100.0, True))
+
+    if len(result) < limit:
+        used = {row for row, _, _ in result}
+        for row, score in ranked[base_count:]:
+            if row in used:
+                continue
+            result.append((row, score, False))
+            used.add(row)
+            if len(result) == limit:
+                break
+    return result[:limit]
+
+
+def cold_start_recommendations(
+    tracks: pd.DataFrame,
+    favorite_genres: list[str] | None = None,
+    limit: int = 20,
+    seed: int | None = None,
+) -> list[tuple[int, float, bool]]:
+    """Diverse popular list for users with fewer than 20 events."""
+    if limit <= 0 or len(tracks) == 0:
+        return []
+
+    genres = tracks["playlist_genre"].astype(str).to_numpy()
+    known_genres = sorted(set(genres.tolist()))
+    lookup = {genre.lower(): genre for genre in known_genres}
+    favorites: list[str] = []
+    for genre in favorite_genres or []:
+        key = str(genre).strip().lower()
+        if key in lookup and lookup[key] not in favorites:
+            favorites.append(lookup[key])
+
+    base_genres = favorites if favorites else known_genres
+    top_per_genre: dict[str, list[int]] = {genre: [] for genre in base_genres}
+    order = np.lexsort(
+        (
+            tracks["track_id"].astype(str).to_numpy(),
+            -tracks["track_popularity"].to_numpy(dtype=np.float64),
+        )
+    )
+    for position in order:
+        row = int(position)
+        genre = str(tracks.iloc[row]["playlist_genre"])
+        rows = top_per_genre.get(genre)
+        if rows is not None and len(rows) < COLD_START_TOP_PER_GENRE:
+            rows.append(row)
+
+    round_robin: list[int] = []
+    round_index = 0
+    while len(round_robin) < limit:
+        added = False
+        for genre in base_genres:
+            rows = top_per_genre[genre]
+            if round_index < len(rows):
+                round_robin.append(rows[round_index])
+                added = True
+                if len(round_robin) == limit:
+                    break
+        if not added:
+            break
+        round_index += 1
+
+    popularity = tracks["track_popularity"].to_numpy(dtype=np.float64)
+    slots = exploration_slots(limit) if favorites else 0
+    base_target = max(limit - slots, 0)
+    result = [
+        (row, float(popularity[row]) / 100.0, False)
+        for row in round_robin[:base_target]
+    ]
+
+    if favorites and slots > 0:
+        rng = (
+            np.random.default_rng(seed) if seed is not None else np.random.default_rng()
+        )
+        explore_rows = select_exploration_rows(
+            tracks,
+            {row for row, _, _ in result},
+            set(favorites),
+            min(slots, limit - len(result)),
+            rng,
+        )
+        for row in explore_rows:
+            result.append((row, float(popularity[row]) / 100.0, True))
+        used = {row for row, _, _ in result}
+        for row in round_robin[base_target:]:
+            if row not in used:
+                result.append((row, float(popularity[row]) / 100.0, False))
+                used.add(row)
+                if len(result) == limit:
+                    break
+    else:
+        result = [
+            (row, float(popularity[row]) / 100.0, False)
+            for row in round_robin[:limit]
+        ]
+    return result[:limit]
+
+
+def recommend(
+    events: pd.DataFrame,
+    tracks: pd.DataFrame,
+    vectors: np.ndarray,
+    track_index: dict[str, int],
+    artifact: dict,
+    now: pd.Timestamp,
+    limit: int = 20,
+    session_id: str | None = None,
+    favorite_genres: list[str] | None = None,
+    seed: int | None = None,
+) -> list[dict]:
+    """Full recommender pipeline including cold start and extra layers."""
+    if limit <= 0:
+        return []
+    now = pd.Timestamp(now)
+    history = history_before(events, now)
+
+    if len(history) < COLD_START_MIN_EVENTS:
+        rows = cold_start_recommendations(tracks, favorite_genres, limit, seed)
+    else:
+        selected, features = build_ranker_matrix(
+            history, tracks, vectors, track_index, now, session_id=session_id
+        )
+        if not selected:
+            rows = cold_start_recommendations(tracks, favorite_genres, limit, seed)
+        else:
+            probabilities = predict_scores(artifact, features, "model")
+            ranked_rows, ranked_scores = apply_session_adaptation(
+                selected, probabilities, history, vectors, track_index, session_id
+            )
+            top_genres = user_top_genres(history, tracks, now)
+            excluded = {
+                track_index[track_id]
+                for track_id in excluded_tracks(history, now)
+                if track_id in track_index
+            }
+            rows = apply_exploration(
+                ranked_rows,
+                ranked_scores,
+                tracks,
+                top_genres,
+                limit,
+                seed,
+                excluded,
+            )
+
+    track_ids = tracks["track_id"].to_numpy()
+    return [
+        {
+            "track_id": str(track_ids[row]),
+            "score": float(score),
+            "explore": bool(explore),
+        }
+        for row, score, explore in rows
+    ]
 
 
 def load_catalog(
