@@ -1,8 +1,8 @@
-"""Evaluation protocol, baselines and context ranker for the simulated logs.
+"""Evaluation protocol, baselines, context ranker and extra layers.
 
 Run from the repository root with `python ml/evaluate.py`.
 Requires preprocessing, simulator and ranker outputs (v0.1, v0.2, v0.5).
-Writes `reports/eval_v0.5.json` and `reports/eval_v0.5.md`.
+Writes `reports/eval_v0.6.json` and `reports/eval_v0.6.md`.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ BUCKET_START_HOUR = {"morning": 5, "afternoon": 12, "evening": 17, "night": 22}
 BUCKET_LENGTH_HOURS = {"morning": 7, "afternoon": 5, "evening": 5, "night": 7}
 BUCKET_ORDER = common.BUCKET_ORDER
 
-REPORT_VERSION = "v0.5"
+REPORT_VERSION = "v0.6"
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
 REPORTS_DIR = ROOT / "reports"
@@ -280,6 +280,7 @@ def evaluate_models(
         "popularity",
         "taste",
         "full",
+        "full_layers",
         "ablation",
         "strict",
     )
@@ -292,6 +293,9 @@ def evaluate_models(
     relevant_counts: list[int] = []
     hidden_hits = 0
     hidden_recommendations = 0
+    hidden_layers_hits = 0
+    hidden_layers_recommendations = 0
+    track_ids = tracks["track_id"].to_numpy()
 
     for user_id in sampled_users:
         user_all = events[events["user_id"] == user_id].sort_values(
@@ -356,6 +360,29 @@ def evaluate_models(
             recommendations["full"] = [
                 track_id for track_id, _ in ranker_lists["model"]
             ]
+            full_rows = [
+                track_index[track_id] for track_id, _ in ranker_lists["model"]
+            ]
+            full_scores = [
+                score for _, score in ranker_lists["model"]
+            ]
+            top_genres = rec.user_top_genres(history_events, tracks, query_time)
+            layer_ranked = rec.apply_exploration(
+                full_rows,
+                full_scores,
+                tracks,
+                top_genres,
+                MAX_K,
+                seed=seed,
+                extra_excluded_rows={
+                    track_index[track_id]
+                    for track_id in excluded
+                    if track_id in track_index
+                },
+            )
+            recommendations["full_layers"] = [
+                str(track_ids[row]) for row, _, _ in layer_ranked
+            ]
             recommendations["ablation"] = [
                 track_id for track_id, _ in ranker_lists["ablation_model"]
             ]
@@ -384,6 +411,14 @@ def evaluate_models(
                     if genres_by_track.get(track_id) in favorite
                 )
                 hidden_recommendations += len(recommendations["full"])
+                hidden_layers_hits += sum(
+                    1
+                    for track_id in recommendations["full_layers"]
+                    if genres_by_track.get(track_id) in favorite
+                )
+                hidden_layers_recommendations += len(
+                    recommendations["full_layers"]
+                )
 
     if not relevant_counts:
         raise ValueError("No test query with a relevant track was found")
@@ -411,6 +446,12 @@ def evaluate_models(
         "favorite_genre_share": (
             float(hidden_hits / hidden_recommendations)
             if hidden_recommendations
+            else float("nan")
+        ),
+        "layers_recommendations": int(hidden_layers_recommendations),
+        "layers_favorite_genre_share": (
+            float(hidden_layers_hits / hidden_layers_recommendations)
+            if hidden_layers_recommendations
             else float("nan")
         ),
     }
@@ -475,8 +516,17 @@ def write_reports(
     ) + " | Hits@10 | Hits@20 |"
     separator = "|---|" + "---|" * (2 * len(K_VALUES)) + "---|---|"
 
+    model_labels = {
+        "random": "Random",
+        "popularity": "Popularity",
+        "taste": "Taste",
+        "full": "Full",
+        "full_layers": "Full + layers",
+        "ablation": "Ablation",
+        "strict": "Strict",
+    }
     lines = [
-        f"# Evaluation {REPORT_VERSION} - context-aware ranker",
+        f"# Evaluation {REPORT_VERSION} - context-aware ranker with extra layers",
         "",
         f"- Random seed: {result['random_seed']}",
         f"- Users evaluated: {result['evaluated_users']} "
@@ -513,6 +563,12 @@ def write_reports(
         "ranked by best profile similarity. No context and no ranker.",
         "- **Full** (d): the same stage 1 candidates, re-ranked by the LightGBM "
         "classifier using context, user, track, session and taste-profile features.",
+        "- **Full + layers**: the same full ranking with the v0.6 exploration layer "
+        f"applied (15% of slots rounded, seed {result['random_seed']}): trailing "
+        "slots are replaced with popularity-weighted random tracks outside the "
+        "user's top 3 genres. Session adaptation is inactive at a fresh query "
+        "because no session is active, and cold start is not reached because the "
+        "evaluated users have long histories.",
         "- **Light ablation**: the same ranker trained without the five context "
         "features (`hour_sin`, `hour_cos`, `weekday`, `is_weekend`, `time_bucket`).",
         f"- **Strict ablation**: the same ranker trained without these 14 time/bucket "
@@ -533,8 +589,9 @@ def write_reports(
             for k in K_VALUES
         )
         hits = result["hit_counts"][model]
+        label = model_labels.get(model, model.capitalize())
         lines.append(
-            f"| {model.capitalize()} | {cells} | "
+            f"| {label} | {cells} | "
             f"{hits['recall@10']:,} | {hits['recall@20']:,} |"
         )
 
@@ -573,9 +630,13 @@ def write_reports(
         "## Hidden-taste check",
         "",
         f"- Users checked: {hidden['users']}",
-        f"- Top-20 recommendations checked: {hidden['recommendations']:,}",
-        f"- Share in the user's true favorite genres: "
+        f"- Top-20 recommendations checked (Full): {hidden['recommendations']:,}",
+        f"- Share in the user's true favorite genres (Full): "
         f"{hidden['favorite_genre_share']:.4f}",
+        f"- Top-20 recommendations checked (Full + layers): "
+        f"{hidden['layers_recommendations']:,}",
+        f"- Share in the user's true favorite genres (Full + layers): "
+        f"{hidden['layers_favorite_genre_share']:.4f}",
         "",
         "## Ranker",
         "",
