@@ -1,4 +1,4 @@
-"""Unit tests for the preprocessing, simulator, evaluation and ranker modules.
+"""Unit tests for the preprocessing, simulator, evaluation, ranker and backend.
 
 Run from the repository root with `pytest`.
 """
@@ -12,9 +12,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from fastapi.testclient import TestClient
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "ml"))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "ml"))
 
+import backend.main as backend
 import common
 import evaluate as ev
 import preprocess as pp
@@ -689,3 +693,543 @@ def test_ranker_feature_sets_match_the_model_contract() -> None:
             }
         )
     ).tolist() == [0, 1, 1, 0]
+
+
+GENRES = ["edm", "latin", "pop", "r&b", "rap", "rock"]
+API_NOW = "2026-10-10T12:00:00+03:00"
+
+
+class ConstantRanker:
+    """Ranker stub returning the same probability for every candidate."""
+
+    def predict_proba(self, frame: pd.DataFrame) -> np.ndarray:
+        probabilities = np.full(len(frame), 0.5, dtype=np.float64)
+        return np.column_stack([1.0 - probabilities, probabilities])
+
+
+def make_backend_state(per_genre: int = 10, seed: int = 7) -> backend.CatalogState:
+    """Synthetic catalog, vectors, index and ranker stub for API and layer tests."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for genre_index, genre in enumerate(GENRES):
+        for index in range(per_genre):
+            rows.append(
+                {
+                    "track_id": f"{genre}_{index:02d}",
+                    "track_name": f"{genre.title()} Song {index}",
+                    "track_artist": f"Artist {genre} {index % 3}",
+                    "track_popularity": int(
+                        20 + (index * 13 + genre_index * 7) % 81
+                    ),
+                    "track_album_id": f"album_{genre_index}",
+                    "track_album_name": f"Album {genre}",
+                    "track_album_release_date": "2020-01-01",
+                    "playlist_name": "Test playlist",
+                    "playlist_id": f"playlist_{genre_index}",
+                    "playlist_genre": genre,
+                    "playlist_subgenre": f"{genre} sub {index % 2}",
+                    "danceability": float(rng.random()),
+                    "energy": float(rng.random()),
+                    "valence": float(rng.random()),
+                    "speechiness": float(rng.random() * 0.2),
+                    "acousticness": float(rng.random()),
+                    "instrumentalness": float(rng.random() * 0.2),
+                    "liveness": float(rng.random() * 0.2),
+                    "key": index % 12,
+                    "mode": index % 2,
+                    "loudness": -10.0 + float(rng.random() * 5.0),
+                    "tempo": 90.0 + float(rng.random() * 60.0),
+                    "duration_ms": 180_000 + index * 1000,
+                    "release_year": 2020,
+                    "genre_id": genre_index,
+                    "subgenre_id": genre_index * 2 + index % 2,
+                }
+            )
+    tracks = pd.DataFrame(rows)
+    vectors = rec.normalize_rows(rng.normal(size=(len(tracks), 6))).astype(
+        np.float32
+    )
+    track_index = {
+        str(track_id): position
+        for position, track_id in enumerate(tracks["track_id"])
+    }
+    artifact = {
+        "model": ConstantRanker(),
+        "feature_names": rec.FEATURE_NAMES,
+        "ablation_model": None,
+        "strict_ablation_model": None,
+    }
+    return backend.CatalogState(tracks, vectors, track_index, artifact)
+
+
+def make_api_event(
+    index: int = 0,
+    track_id: str = "pop_00",
+    started_at: str = "2026-09-01T06:00:00+03:00",
+    action: str = "play",
+    completion_ratio: float = 0.9,
+    listened_ms: int | None = None,
+    session_id: str = "s1",
+    user_id: str = "u1",
+) -> dict:
+    """Build one valid event dictionary for API tests."""
+    duration_ms = 200_000
+    if listened_ms is None:
+        listened_ms = int(duration_ms * completion_ratio)
+    return {
+        "event_id": f"e{index}",
+        "user_id": user_id,
+        "track_id": track_id,
+        "started_at": started_at,
+        "listened_ms": listened_ms,
+        "duration_ms": duration_ms,
+        "completion_ratio": completion_ratio,
+        "action": action,
+        "source": "recommendation",
+        "session_id": session_id,
+    }
+
+
+def make_api_history() -> list[dict]:
+    """24 positive events over 6 days in the pop, rock and latin genres."""
+    pool = [
+        f"{genre}_{index:02d}"
+        for genre in ("pop", "rock", "latin")
+        for index in range(4)
+    ]
+    events = []
+    for day in range(6):
+        for slot in range(4):
+            events.append(
+                make_api_event(
+                    index=day * 4 + slot,
+                    track_id=pool[(day * 4 + slot) % len(pool)],
+                    started_at=f"2026-09-{day + 1:02d}T{6 + slot * 4:02d}:00:00+03:00",
+                    session_id=f"hist-{day}",
+                )
+            )
+    return events
+
+
+def make_recommend_payload(**overrides) -> dict:
+    """Build a valid POST /recommend payload."""
+    payload = {
+        "now": API_NOW,
+        "limit": 20,
+        "session_id": "cur",
+        "events": make_api_history(),
+        "favorite_genres": [],
+        "seed": 42,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_exploration_slots_rounded_and_minimum() -> None:
+    assert rec.exploration_slots(0) == 0
+    assert rec.exploration_slots(1) == 0
+    assert rec.exploration_slots(3) == 0
+    assert rec.exploration_slots(4) == 1
+    assert rec.exploration_slots(5) == 1
+    assert rec.exploration_slots(10) == 2
+    assert rec.exploration_slots(20) == 3
+
+
+def test_exploration_replaces_fifteen_percent_outside_top_genres() -> None:
+    state = make_backend_state()
+    tracks = state.tracks
+    top_genres = {"pop", "rock", "latin"}
+    ranked_rows = list(range(20))
+    ranked_scores = [1.0 - position * 0.01 for position in range(20)]
+
+    result = rec.apply_exploration(
+        ranked_rows, ranked_scores, tracks, top_genres, 20, seed=42
+    )
+
+    assert len(result) == 20
+    base = [(row, score) for row, score, explore in result if not explore]
+    explores = [(row, score) for row, score, explore in result if explore]
+    assert [row for row, _ in base] == ranked_rows[:17]
+    assert len(explores) == 3
+    assert len({row for row, _, _ in result}) == 20
+    for row, score in explores:
+        assert tracks.iloc[row]["playlist_genre"] not in top_genres
+        assert np.isclose(score, tracks.iloc[row]["track_popularity"] / 100.0)
+
+    repeated = rec.apply_exploration(
+        ranked_rows, ranked_scores, tracks, top_genres, 20, seed=42
+    )
+    assert repeated == result
+    other_seed = rec.apply_exploration(
+        ranked_rows, ranked_scores, tracks, top_genres, 20, seed=7
+    )
+    assert [row for row, _, explore in other_seed if explore] != [
+        row for row, _ in explores
+    ]
+
+    small = rec.apply_exploration(
+        ranked_rows, ranked_scores, tracks, top_genres, 5, seed=42
+    )
+    assert len(small) == 5
+    assert sum(explore for _, _, explore in small) == 1
+
+
+def test_cold_start_is_diverse_and_respects_favorite_genres() -> None:
+    state = make_backend_state()
+    tracks = state.tracks
+
+    diverse = rec.cold_start_recommendations(tracks, None, limit=20, seed=42)
+    assert len(diverse) == 20
+    assert len({row for row, _, _ in diverse}) == 20
+    assert all(not explore for _, _, explore in diverse)
+    first_round_genres = {
+        tracks.iloc[row]["playlist_genre"] for row, _, _ in diverse[:6]
+    }
+    assert first_round_genres == set(GENRES)
+
+    preferred = ["pop", "rock"]
+    favorites = rec.cold_start_recommendations(
+        tracks, preferred, limit=20, seed=42
+    )
+    assert len(favorites) == 20
+    assert len({row for row, _, _ in favorites}) == 20
+    explore_rows = [row for row, _, explore in favorites if explore]
+    base_rows = [row for row, _, explore in favorites if not explore]
+    assert len(explore_rows) == 3
+    assert all(
+        tracks.iloc[row]["playlist_genre"] in preferred for row in base_rows
+    )
+    assert all(
+        tracks.iloc[row]["playlist_genre"] not in preferred
+        for row in explore_rows
+    )
+    assert rec.cold_start_recommendations(
+        tracks, preferred, limit=20, seed=42
+    ) == favorites
+
+    events = pd.DataFrame(
+        [make_api_event(index=index, track_id=f"pop_{index:02d}") for index in range(5)],
+        columns=backend.EVENT_COLUMNS,
+    )
+    now = pd.Timestamp(API_NOW)
+    cold = rec.recommend(
+        events,
+        tracks,
+        state.vectors,
+        state.track_index,
+        None,
+        now,
+        limit=10,
+        favorite_genres=preferred,
+        seed=42,
+    )
+    assert len(cold) == 10
+    assert sum(item["explore"] for item in cold) == 2
+
+
+def test_session_adaptation_triggers_on_skip_streak_and_changes_scores() -> None:
+    vectors = np.array(
+        [[1.0, 0.0], [0.0, 1.0], [0.8, 0.6], [0.6, 0.8]], dtype=np.float64
+    )
+    track_index = {"a": 0, "b": 1, "c": 2, "d": 3}
+    history = pd.DataFrame(
+        {
+            "event_id": ["e1", "e2", "e3", "e4", "e5"],
+            "session_id": ["s1"] * 5,
+            "track_id": ["a", "b", "c", "c", "c"],
+            "started_at": pd.to_datetime(
+                [
+                    "2026-10-10T18:00:00+03:00",
+                    "2026-10-10T18:05:00+03:00",
+                    "2026-10-10T18:10:00+03:00",
+                    "2026-10-10T18:20:00+03:00",
+                    "2026-10-10T18:30:00+03:00",
+                ]
+            ),
+            "action": ["play", "play", "skip", "skip", "skip"],
+            "completion_ratio": [0.9, 0.9, 0.02, 0.02, 0.02],
+            "listened_ms": [180_000, 180_000, 3_000, 3_000, 3_000],
+        }
+    )
+    rows = [0, 1, 3]
+    scores = np.array([0.5, 0.5, 0.5])
+
+    adapted_rows, adapted_scores = rec.apply_session_adaptation(
+        rows, scores, history, vectors, track_index, "s1"
+    )
+
+    assert adapted_rows == [0, 1]
+    session_vector = np.array([1.0, 1.0]) / math.sqrt(2.0)
+    expected = 0.7 * 0.5 + 0.3 * float(np.dot(vectors[0], session_vector))
+    assert np.allclose(adapted_scores, [expected, expected])
+
+    unchanged_rows, unchanged_scores = rec.apply_session_adaptation(
+        rows, scores, history, vectors, track_index, "other-session"
+    )
+    assert unchanged_rows == rows
+    assert np.allclose(unchanged_scores, scores)
+
+
+def test_skip_streak_changes_end_to_end_recommendation_list() -> None:
+    state = make_backend_state()
+    events = make_api_history()
+    session_events = [
+        make_api_event(
+            index=24,
+            track_id="pop_00",
+            started_at="2026-10-10T08:00:00+03:00",
+            action="play",
+            completion_ratio=0.9,
+            session_id="streak",
+        ),
+        make_api_event(
+            index=25,
+            track_id="rock_00",
+            started_at="2026-10-10T08:05:00+03:00",
+            action="play",
+            completion_ratio=0.9,
+            session_id="streak",
+        ),
+        make_api_event(
+            index=26,
+            track_id="latin_00",
+            started_at="2026-10-10T08:10:00+03:00",
+            action="skip",
+            completion_ratio=0.02,
+            listened_ms=3_000,
+            session_id="streak",
+        ),
+        make_api_event(
+            index=27,
+            track_id="latin_01",
+            started_at="2026-10-10T08:12:00+03:00",
+            action="skip",
+            completion_ratio=0.02,
+            listened_ms=3_000,
+            session_id="streak",
+        ),
+        make_api_event(
+            index=28,
+            track_id="latin_02",
+            started_at="2026-10-10T08:14:00+03:00",
+            action="skip",
+            completion_ratio=0.02,
+            listened_ms=3_000,
+            session_id="streak",
+        ),
+    ]
+    frame = pd.DataFrame(events + session_events, columns=backend.EVENT_COLUMNS)
+    now = pd.Timestamp(API_NOW)
+
+    with_streak = rec.recommend(
+        frame,
+        state.tracks,
+        state.vectors,
+        state.track_index,
+        state.artifact,
+        now,
+        limit=20,
+        session_id="streak",
+        seed=42,
+    )
+    without_streak = rec.recommend(
+        frame,
+        state.tracks,
+        state.vectors,
+        state.track_index,
+        state.artifact,
+        now,
+        limit=20,
+        session_id="another-session",
+        seed=42,
+    )
+    assert [item["track_id"] for item in with_streak] != [
+        item["track_id"] for item in without_streak
+    ]
+
+
+def test_backend_endpoints_work() -> None:
+    state = make_backend_state()
+    app = backend.create_app(state)
+    with TestClient(app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json() == {"status": "ok", "model_version": "v0.6"}
+        assert client.get("/docs").status_code == 200
+        assert client.get("/openapi.json").status_code == 200
+
+        search = client.get("/tracks/search", params={"q": "POP SONG"})
+        assert search.status_code == 200
+        results = search.json()
+        assert len(results) == 10
+        assert all("Pop Song" in item["track_name"] for item in results)
+        popularity = [item["track_popularity"] for item in results]
+        assert popularity == sorted(popularity, reverse=True)
+
+        by_artist = client.get(
+            "/tracks/search", params={"q": "artist rock 1", "limit": 5}
+        ).json()
+        assert len(by_artist) <= 5
+        assert all("artist rock 1" in item["track_artist"].lower() for item in by_artist)
+
+        track = client.get("/tracks/pop_00")
+        assert track.status_code == 200
+        assert track.json()["track_name"] == "Pop Song 0"
+        assert client.get("/tracks/unknown").status_code == 404
+        assert client.get("/tracks/unknown/similar").status_code == 404
+
+        similar = client.get("/tracks/pop_00/similar", params={"limit": 3})
+        assert similar.status_code == 200
+        similar_items = similar.json()
+        assert len(similar_items) == 3
+        assert "pop_00" not in [item["track_id"] for item in similar_items]
+        scores = [item["score"] for item in similar_items]
+        assert scores == sorted(scores, reverse=True)
+        row = state.track_index["pop_00"]
+        expected = state.vectors.astype(np.float64) @ state.vectors[row].astype(
+            np.float64
+        )
+        expected[row] = -np.inf
+        assert np.isclose(scores[0], float(np.max(expected)))
+
+        cold_payload = make_recommend_payload(
+            limit=20,
+            session_id="cold",
+            events=[
+                make_api_event(
+                    index=0,
+                    track_id="pop_00",
+                    started_at="2026-10-10T10:00:00+03:00",
+                )
+            ],
+            favorite_genres=["pop", "rock"],
+            seed=42,
+        )
+        cold = client.post("/recommend", json=cold_payload)
+        assert cold.status_code == 200
+        body = cold.json()
+        assert body["model_version"] == "v0.6"
+        assert len(body["recommendations"]) == 20
+        assert sum(item["explore"] for item in body["recommendations"]) == 3
+        assert all(
+            item["playlist_genre"] in {"pop", "rock"}
+            for item in body["recommendations"]
+            if not item["explore"]
+        )
+        for item in body["recommendations"]:
+            assert set(item) == {
+                "track_id",
+                "track_name",
+                "track_artist",
+                "playlist_genre",
+                "score",
+                "explore",
+            }
+
+        regular = client.post("/recommend", json=make_recommend_payload())
+        assert regular.status_code == 200
+        regular_items = regular.json()["recommendations"]
+        assert len(regular_items) == 20
+        assert sum(item["explore"] for item in regular_items) == 3
+        assert len({item["track_id"] for item in regular_items}) == 20
+        assert regular_items[-3]["explore"] is True
+
+
+def test_backend_recommend_validates_input() -> None:
+    app = backend.create_app(make_backend_state())
+    with TestClient(app) as client:
+        invalid_payloads = []
+        invalid_payloads.append(
+            make_recommend_payload(
+                events=[make_api_event(action="pause")]
+            )
+        )
+        invalid_payloads.append(
+            make_recommend_payload(
+                events=[make_api_event(completion_ratio=1.2)]
+            )
+        )
+        invalid_payloads.append(
+            make_recommend_payload(
+                events=[
+                    make_api_event(
+                        listened_ms=250_000, completion_ratio=0.9
+                    )
+                ]
+            )
+        )
+        invalid_payloads.append(make_recommend_payload(limit=0))
+        invalid_payloads.append(make_recommend_payload(limit=101))
+        invalid_payloads.append(
+            make_recommend_payload(now="2026-10-10T12:00:00")
+        )
+        invalid_payloads.append(make_recommend_payload(session_id=""))
+
+        missing_field_event = make_api_event()
+        del missing_field_event["user_id"]
+        invalid_payloads.append(
+            make_recommend_payload(events=[missing_field_event])
+        )
+        extra_field_event = make_api_event()
+        extra_field_event["unexpected"] = 1
+        invalid_payloads.append(
+            make_recommend_payload(events=[extra_field_event])
+        )
+        too_many = []
+        for index in range(501):
+            event = make_api_event(index=index)
+            event["event_id"] = f"bulk-{index}"
+            too_many.append(event)
+        invalid_payloads.append(make_recommend_payload(events=too_many))
+
+        for payload in invalid_payloads:
+            response = client.post("/recommend", json=payload)
+            assert response.status_code == 422
+
+        assert (
+            client.get("/tracks/search", params={"limit": 0}).status_code
+            == 422
+        )
+        assert (
+            client.get("/tracks/pop_00/similar", params={"limit": 0}).status_code
+            == 422
+        )
+
+
+def snapshot_files() -> dict[str, tuple[int, int]]:
+    """Snapshot mtime and size of project files, ignoring tooling folders."""
+    ignored = {".git", ".venv", "__pycache__", ".pytest_cache"}
+    snapshot: dict[str, tuple[int, int]] = {}
+    for path in ROOT.rglob("*"):
+        if not path.is_file():
+            continue
+        if ignored.intersection(path.parts):
+            continue
+        stat = path.stat()
+        snapshot[str(path)] = (stat.st_mtime_ns, stat.st_size)
+    return snapshot
+
+
+def test_backend_is_stateless_and_writes_no_files() -> None:
+    state = make_backend_state()
+    app = backend.create_app(state)
+    with TestClient(app) as client:
+        cold_payload = make_recommend_payload(
+            events=[],
+            limit=10,
+            session_id="cold",
+            favorite_genres=["pop"],
+            seed=42,
+        )
+        first_cold = client.post("/recommend", json=cold_payload).json()
+
+        before = snapshot_files()
+        response = client.post(
+            "/recommend", json=make_recommend_payload(limit=20)
+        )
+        after = snapshot_files()
+        assert response.status_code == 200
+        assert before == after
+
+        second_cold = client.post("/recommend", json=cold_payload).json()
+        assert second_cold == first_cold
