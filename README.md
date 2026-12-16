@@ -76,23 +76,45 @@ writes `data/ranker.joblib` (a dict with both models, the feature order and trai
 metadata). The fixed seed is `42`. The script also prints the top 10 full-model tracks for
 the first three simulated users.
 
-## Evaluation (v0.5)
+## Backend (v0.6)
+
+```bash
+uvicorn backend.main:app --reload
+```
+
+Loads `data/tracks.parquet`, `data/track_vectors.npy`, `data/track_index.json` and
+`data/ranker.joblib` read-only at startup. Endpoints:
+
+- `GET /health` -> `{"status": "ok", "model_version": "v0.6"}`
+- `GET /tracks/search?q=&limit=20` -> case-insensitive substring match on track name or artist, ordered by popularity
+- `GET /tracks/{track_id}` -> track metadata
+- `GET /tracks/{track_id}/similar?limit=10` -> cosine nearest tracks
+- `POST /recommend` -> stateless recommendations from the request's `now`, `session_id`, last up to 500 events, `favorite_genres`, `limit` and optional `seed`; responds with `model_version` and `{track_id, track_name, track_artist, playlist_genre, score, explore}` items
+
+CORS is enabled for local development, requests are validated with pydantic (bad input returns
+422), and interactive docs are at `http://127.0.0.1:8000/docs`. The server never stores or
+logs request events; `/recommend` returns in about 0.12-0.17 seconds for a 500-event history
+on the development laptop.
+
+## Evaluation (v0.6)
 
 ```bash
 python ml/evaluate.py
 ```
 
 Requires the preprocessing, simulator and ranker outputs. Uses seed `42` and writes
-`reports/eval_v0.5.json` and `reports/eval_v0.5.md`.
+`reports/eval_v0.6.json` and `reports/eval_v0.6.md`. Previous reports (`eval_v0.3` to
+`eval_v0.5`) are kept.
 
 Protocol: per user, the first 80% of active calendar days are training data and the last
 20% are test data (never a random split). For every test day and time bucket, one query is
 made at the bucket start; relevant tracks are the distinct tracks completed in that bucket.
-Only events strictly before the query are used. The v0.5 report covers four methods:
-uniform random (a), popularity (b), the stage 1 taste-vector model only (c), and the full
-two-stage model with the context ranker (d). It also reports ROC-AUC on every test event,
-the context ablation (full ranker versus the same model without context features) and a
-hidden-taste check on 20 users.
+Only events strictly before the query are used. The report covers four methods: uniform
+random (a), popularity (b), the stage 1 taste-vector model only (c), and the full
+two-stage model with the context ranker (d). It also evaluates the full model with the v0.6
+extra layers (15% popularity-weighted exploration outside top 3 genres, seed 42), reports
+ROC-AUC on every test event, the context ablation (full ranker versus the same model
+without context features) and a hidden-taste check on 20 users.
 
 The taste model builds decayed taste vectors, splits positive events into 1-3 K-means
 profiles, searches the full catalog with numpy cosine similarity, excludes tracks played in
@@ -112,9 +134,9 @@ Tests live in `tests.py` at the repository root and do not require the dataset.
 ml/common.py        shared time-context and day-split helpers
 ml/preprocess.py    cleaning + feature extraction
 ml/simulator.py     synthetic users and listening histories
-ml/recommender.py   taste candidates, context features and LightGBM ranker (v0.5)
-ml/evaluate.py      time split, ranking metrics, baselines and ablation (v0.3+)
-backend/main.py     FastAPI app (v0.6)
+ml/recommender.py   taste candidates, ranker and extra layers (v0.6)
+ml/evaluate.py      time split, ranking metrics, baselines, ablation and layers (v0.6)
+backend/main.py     stateless FastAPI app (v0.6)
 mobile/             Flutter app (v0.7)
 tests.py            pytest suite
 reports/            committed metrics and plots
@@ -132,6 +154,29 @@ git checkout -b restore-v0.1 v0.1   # continue working from it
 Never rewrite history or force-push.
 
 ## Version notes
+
+### v0.6 - Backend API, session adaptation, exploration and cold start
+
+- `ml/recommender.py` adds the three extra layers: session adaptation (3+ negative events
+  among the last 5 of the current session re-rank candidates with
+  `0.7 * ranker_prob + 0.3 * cosine(candidate, session_vector)` and remove candidates with
+  cosine > 0.9 to the last 3 skipped tracks), exploration (15% of list slots rounded, at
+  least 1 when `limit >= 5`, replaced by popularity-weighted random tracks outside the
+  user's top 3 genres, seeded when `seed` is given) and cold start (fewer than 20 events ->
+  round-robin popular list from the top 30 per genre, restricted to favorite genres plus
+  15% exploration when favorites are chosen). `recommend()` applies all layers.
+- `backend/main.py` adds the stateless FastAPI server with the five endpoints, CORS,
+  pydantic input validation (422 on bad input), OpenAPI docs at `/docs`, and read-only
+  startup loading of the catalog, vectors, index and ranker.
+- Evaluation rerun to `reports/eval_v0.6.md`: the full ranker numbers are unchanged from
+  v0.5 (Recall@20 0.0080 / NDCG@20 0.0060, AUC 0.6959). With the exploration layer the
+  full model gets Recall@20 0.0064 / NDCG@20 0.0053, still ahead of popularity
+  (0.0011 / 0.0006) and taste-only (0.0038 / 0.0025); hidden-taste share is 0.8648 with
+  layers versus 0.9873 without (exploration intentionally uses other genres).
+- `POST /recommend` takes about 0.12-0.17 s for a 500-event history.
+- Tests cover cold start, session adaptation changing the list on a skip streak, the ~15%
+  exploration share, request validation (422), statelessness (no files written), all
+  endpoints, OpenAPI docs and the extra-layer logic.
 
 ### v0.5 - Context-aware ranker
 
