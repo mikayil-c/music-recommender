@@ -24,6 +24,72 @@ pip install -r requirements.txt
 Place the dataset at `data/spotify_songs.csv` (Kaggle "30000 Spotify Songs"). `data/` is
 gitignored and never committed.
 
+## Full pipeline at a glance
+
+From a clean clone after placing the dataset:
+
+```bash
+python ml/preprocess.py
+python ml/simulator.py
+python ml/recommender.py
+python ml/evaluate.py
+uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+In a second terminal, with an Android emulator running:
+
+```bash
+cd mobile
+flutter pub get
+flutter run
+```
+
+Checks:
+
+```bash
+pytest
+cd mobile && flutter test && flutter analyze
+```
+
+## Architecture and data flow
+
+```mermaid
+flowchart LR
+    subgraph Device["User device - Flutter app (mobile/)"]
+        Screens["Screens: Home, Search, Library, Now Playing, Settings"]
+        Player["Simulated player (player.dart)"]
+        DB[("drift SQLite: listen_events, liked_tracks, settings, cached_recommendations")]
+        Screens --> Player
+        Player -->|"records listening event"| DB
+        DB -->|"last 500 events, now, session, genres"| Screens
+        DB -->|"offline cache"| Screens
+    end
+
+    subgraph Server["Stateless FastAPI backend (backend/main.py)"]
+        API["GET /health, /tracks/search, /tracks/:id, /tracks/:id/similar; POST /recommend"]
+        Rec["ml/recommender.py: taste profiles, LightGBM ranker, session adaptation, exploration, cold start"]
+        API --> Rec
+    end
+
+    Data[("Read-only artifacts: tracks.parquet, track_vectors.npy, track_index.json, ranker.joblib")]
+
+    Screens -->|"POST /recommend with transient payload"| API
+    API -->|"recommendations; events discarded"| Screens
+    Data -->|"loaded once at startup"| API
+```
+
+**Where user data lives.** Listening events, liked tracks, settings (backend URL, favorite
+genres, speed multiplier, local user id) and cached recommendations are written only to the
+on-device SQLite database (`mobile/lib/db.dart`). The app has no account system, no cloud
+sync and no server-side database. On each Home refresh it sends `now`, `session_id`,
+`favorite_genres` and the last 500 events as the request body of `POST /recommend`; Search
+and track/browse lookups send only a query string or track id. The backend builds the user
+profile in memory for that single request, returns recommendations and discards the
+events. It never logs, caches or writes request data to disk (covered by
+`test_backend_is_stateless_and_writes_no_files`); the only files it reads are the read-only
+model artifacts in `data/`. The local development server uses plain HTTP and open CORS —
+put it behind HTTPS and restrict origins before exposing it outside local development.
+
 ## Preprocessing (v0.1)
 
 ```bash
@@ -106,6 +172,8 @@ Requires the preprocessing, simulator and ranker outputs. Uses seed `42` and wri
 `reports/eval_v0.6.json` and `reports/eval_v0.6.md`. Previous reports (`eval_v0.3` to
 `eval_v0.5`) are kept.
 
+v0.9 also records a performance check in `reports/perf_v0.9.md`.
+
 Protocol: per user, the first 80% of active calendar days are training data and the last
 20% are test data (never a random split). For every test day and time bucket, one query is
 made at the bucket start; relevant tracks are the distinct tracks completed in that bucket.
@@ -125,7 +193,7 @@ the last 24 hours or disliked in the last 30 days, and ranks by best profile sim
 The `mobile/` app stores all user data locally in a drift (SQLite) database and talks to
 the stateless backend for catalog search. Local tables: `listen_events` (the PLAN §6
 schema), `liked_tracks`, `settings` (favorite genres, backend URL, speed multiplier, local
-user id) and `cached_recommendations` (ready for v0.8).
+user id) and `cached_recommendations` (offline fallback).
 
 Run the app against a local backend:
 
@@ -195,6 +263,20 @@ What is in v0.8:
 - Demo screenshots of the same imported user in the morning and evening are committed in
   `reports/screenshots/` (`home_morning.png`, `home_evening.png`).
 
+What is in v0.9:
+
+- Error handling and loading states are filled in across the app: a spinner on the tapped
+  recommendation while its metadata loads, disabled/working buttons while onboarding,
+  settings save/import/clear and recommendations run, retry buttons in Library error states,
+  snackbars for failed playback/save/import/clear actions, malformed-response mapping in the
+  API client, and a fallback screen if the local database cannot be opened.
+- Backend input validation now also bounds id/session lengths, the search query length,
+  favorite-genre count and length, and the random seed range (`422` on bad input).
+- Cold-start recommendation generation was optimized after the performance check (from
+  about 3 s to about 33 ms per request); 500-event `/recommend` requests stay around
+  170 ms. Details in `reports/perf_v0.9.md`.
+- README adds the Mermaid architecture diagram and the data-flow/privacy explanation.
+
 ## Tests
 
 ```bash
@@ -211,10 +293,10 @@ Flutter tests live in `mobile/test/`.
 ml/common.py        shared time-context and day-split helpers
 ml/preprocess.py    cleaning + feature extraction
 ml/simulator.py     synthetic users and listening histories
-ml/recommender.py   taste candidates, ranker and extra layers (v0.6)
+ml/recommender.py   taste candidates, ranker, extra layers and cold-start scan fix (v0.9)
 ml/evaluate.py      time split, ranking metrics, baselines, ablation and layers (v0.6)
-backend/main.py     stateless FastAPI app (v0.6)
-mobile/             Flutter app (v0.8)
+backend/main.py     stateless FastAPI app and input validation (v0.9)
+mobile/             Flutter app (v0.9)
 tests.py            pytest suite
 reports/            committed metrics and plots
 ```
@@ -231,6 +313,28 @@ git checkout -b restore-v0.1 v0.1   # continue working from it
 Never rewrite history or force-push.
 
 ## Version notes
+
+### v0.9 - Hardening, validation, performance check and documentation
+
+- App error handling and loading states: `ApiClient` turns malformed `200` bodies and
+  HTTP errors into friendly `ApiException` messages; Home shows a per-track spinner and
+  blocks double taps while metadata loads; playback, onboarding, settings save, speed,
+  demo import and clear-data actions catch failures and show snackbars; Library error
+  views have Retry; a local database startup failure shows a fallback screen instead of
+  crashing.
+- Backend validation limits: ids/session ids 128 chars, search query 200 chars, up to 20
+  favorite genres of 40 chars, seed in `0..2^32-1`; all invalid requests return 422.
+  Tests cover each new limit.
+- Performance check in `reports/perf_v0.9.md` on real artifacts: 500-event `/recommend`
+  median 174.0 ms in-process (max 224.4 ms) and 172.4 ms via local uvicorn (max 193.4 ms).
+  The check exposed a cold-start hotspot: `cold_start_recommendations` scanned all 26,227
+  catalog rows with `tracks.iloc` even after every genre list was full (~2.8-3.4 s per
+  request). It now uses the precomputed genre array and exits early (~33 ms, ~90x faster);
+  cold-start output is unchanged.
+- README adds a Mermaid architecture diagram, the data-flow/privacy explanation and a
+  full pipeline run order. Optional item2vec embeddings were considered and deliberately
+  not added in v0.9.
+- Verification: `pytest` 40 passed; `flutter test` 27 passed; `flutter analyze` clean.
 
 ### v0.8 - Recommendation integration and demo user import
 
@@ -361,5 +465,10 @@ Never rewrite history or force-push.
 
 ## Limitations
 
-All recommendation quality numbers in later versions are measured on simulated listening logs.
-They show how well the model learns the simulator's rules, not real-world listening behaviour.
+All recommendation quality numbers in later versions are measured on simulated listening
+logs. They show how well the model learns the simulator's rules, not real-world listening
+behaviour or real-world success. The dataset has no audio files and no real listening
+history: audio features are metadata proxies and the mobile player is simulated (no real
+audio playback). Item2vec embeddings over real listening sessions were not added. Demo
+users are synthetic and the local development backend uses plain HTTP with open CORS; use
+HTTPS and restricted origins before exposing it beyond local development.
