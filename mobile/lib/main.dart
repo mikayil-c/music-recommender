@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import 'db.dart';
 import 'player.dart';
+import 'screens/home_screen.dart';
 import 'screens/library_screen.dart';
 import 'screens/now_playing_screen.dart';
 import 'screens/onboarding_screen.dart';
@@ -45,7 +46,7 @@ class _MusicAppState extends ConsumerState<MusicApp>
     WidgetsBinding.instance.addObserver(this);
     final onboarded = ref.read(settingsProvider).onboarded;
     _router = GoRouter(
-      initialLocation: onboarded ? '/search' : '/onboarding',
+      initialLocation: onboarded ? '/home' : '/onboarding',
       redirect: (context, state) {
         final isOnboarded = ref.read(settingsProvider).onboarded;
         final location = state.matchedLocation;
@@ -53,7 +54,7 @@ class _MusicAppState extends ConsumerState<MusicApp>
           return '/onboarding';
         }
         if (isOnboarded && location == '/onboarding') {
-          return '/search';
+          return '/home';
         }
         return null;
       },
@@ -67,6 +68,14 @@ class _MusicAppState extends ConsumerState<MusicApp>
             return AppShell(navigationShell: navigationShell);
           },
           branches: [
+            StatefulShellBranch(
+              routes: [
+                GoRoute(
+                  path: '/home',
+                  builder: (context, state) => const HomeScreen(),
+                ),
+              ],
+            ),
             StatefulShellBranch(
               routes: [
                 GoRoute(
@@ -130,7 +139,7 @@ class _MusicAppState extends ConsumerState<MusicApp>
   }
 }
 
-/// Bottom navigation shell with Search, Library and Settings.
+/// Bottom navigation shell with Home, Search, Library and Settings.
 class AppShell extends StatelessWidget {
   const AppShell({super.key, required this.navigationShell});
 
@@ -149,6 +158,7 @@ class AppShell extends StatelessWidget {
           );
         },
         destinations: const [
+          NavigationDestination(icon: Icon(Icons.home), label: 'Home'),
           NavigationDestination(icon: Icon(Icons.search), label: 'Search'),
           NavigationDestination(
             icon: Icon(Icons.library_music),

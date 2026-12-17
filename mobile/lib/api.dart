@@ -36,6 +36,115 @@ class Track {
   final String playlistSubgenre;
 }
 
+/// One recommended track returned by `POST /recommend`.
+class Recommendation {
+  const Recommendation({
+    required this.trackId,
+    required this.trackName,
+    required this.trackArtist,
+    required this.playlistGenre,
+    required this.score,
+    required this.explore,
+  });
+
+  factory Recommendation.fromJson(Map<String, dynamic> json) {
+    return Recommendation(
+      trackId: json['track_id'].toString(),
+      trackName: json['track_name'].toString(),
+      trackArtist: json['track_artist'].toString(),
+      playlistGenre: json['playlist_genre'].toString(),
+      score: (json['score'] as num).toDouble(),
+      explore: json['explore'] == true,
+    );
+  }
+
+  /// Build a recommendation from a locally cached row.
+  factory Recommendation.fromCache(CachedRecommendationRow row) {
+    return Recommendation(
+      trackId: row.trackId,
+      trackName: row.trackName,
+      trackArtist: row.trackArtist,
+      playlistGenre: row.playlistGenre,
+      score: row.score,
+      explore: row.explore,
+    );
+  }
+
+  final String trackId;
+  final String trackName;
+  final String trackArtist;
+  final String playlistGenre;
+  final double score;
+  final bool explore;
+
+  /// Convert into the compact entry stored in the offline cache.
+  CachedRecommendationEntry toCacheEntry() {
+    return CachedRecommendationEntry(
+      trackId: trackId,
+      trackName: trackName,
+      trackArtist: trackArtist,
+      playlistGenre: playlistGenre,
+      score: score,
+      explore: explore,
+    );
+  }
+}
+
+/// Response body of `POST /recommend`.
+class RecommendResponse {
+  const RecommendResponse({
+    required this.modelVersion,
+    required this.recommendations,
+  });
+
+  factory RecommendResponse.fromJson(Map<String, dynamic> json) {
+    final rows = json['recommendations'] as List<dynamic>? ?? const [];
+    return RecommendResponse(
+      modelVersion: json['model_version'].toString(),
+      recommendations: rows
+          .map((row) => Recommendation.fromJson(row as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+
+  final String modelVersion;
+  final List<Recommendation> recommendations;
+}
+
+/// Build the JSON body sent to `POST /recommend`.
+Map<String, dynamic> buildRecommendPayload({
+  required DateTime now,
+  required String sessionId,
+  required List<ListenEvent> events,
+  required List<String> favoriteGenres,
+  int limit = 20,
+  int? seed,
+}) {
+  return {
+    'now': localIso8601(now),
+    'limit': limit,
+    'session_id': sessionId,
+    'events': events
+        .map(
+          (event) => {
+            'event_id': event.eventId,
+            'user_id': event.userId,
+            'track_id': event.trackId,
+            'started_at': event.startedAt,
+            'listened_ms': event.listenedMs,
+            'duration_ms': event.durationMs,
+            'completion_ratio': event.completionRatio,
+            'action': event.action,
+            'source': event.source,
+            'session_id': event.sessionId,
+          },
+        )
+        .toList(),
+    'favorite_genres': favoriteGenres,
+    'seed': ?seed,
+  };
+}
+
 /// Error raised when the backend cannot be reached or rejects a request.
 class ApiException implements Exception {
   const ApiException(this.message);
@@ -84,6 +193,33 @@ class ApiClient {
         '/tracks/${Uri.encodeComponent(trackId)}',
       );
       return Track.fromJson(response.data!);
+    } on DioException catch (error) {
+      throw ApiException(_describe(error));
+    }
+  }
+
+  /// Request context-aware recommendations from the stateless backend.
+  Future<RecommendResponse> recommend({
+    required DateTime now,
+    required String sessionId,
+    required List<ListenEvent> events,
+    required List<String> favoriteGenres,
+    int limit = 20,
+    int? seed,
+  }) async {
+    try {
+      final response = await _dio.post<Map<String, dynamic>>(
+        '/recommend',
+        data: buildRecommendPayload(
+          now: now,
+          sessionId: sessionId,
+          events: events,
+          favoriteGenres: favoriteGenres,
+          limit: limit,
+          seed: seed,
+        ),
+      );
+      return RecommendResponse.fromJson(response.data!);
     } on DioException catch (error) {
       throw ApiException(_describe(error));
     }
