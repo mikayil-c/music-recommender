@@ -1,0 +1,162 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+
+import 'db.dart';
+import 'player.dart';
+import 'screens/library_screen.dart';
+import 'screens/now_playing_screen.dart';
+import 'screens/onboarding_screen.dart';
+import 'screens/search_screen.dart';
+import 'screens/settings_screen.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final database = AppDatabase();
+  final settings = await database.loadOrCreateSettings();
+  runApp(
+    ProviderScope(
+      overrides: [
+        databaseProvider.overrideWithValue(database),
+        initialSettingsProvider.overrideWithValue(settings),
+      ],
+      child: const MusicApp(),
+    ),
+  );
+}
+
+/// Root widget with router and app lifecycle handling.
+class MusicApp extends ConsumerStatefulWidget {
+  const MusicApp({super.key});
+
+  @override
+  ConsumerState<MusicApp> createState() => _MusicAppState();
+}
+
+class _MusicAppState extends ConsumerState<MusicApp>
+    with WidgetsBindingObserver {
+  late final GoRouter _router;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final onboarded = ref.read(settingsProvider).onboarded;
+    _router = GoRouter(
+      initialLocation: onboarded ? '/search' : '/onboarding',
+      redirect: (context, state) {
+        final isOnboarded = ref.read(settingsProvider).onboarded;
+        final location = state.matchedLocation;
+        if (!isOnboarded && location != '/onboarding') {
+          return '/onboarding';
+        }
+        if (isOnboarded && location == '/onboarding') {
+          return '/search';
+        }
+        return null;
+      },
+      routes: [
+        GoRoute(
+          path: '/onboarding',
+          builder: (context, state) => const OnboardingScreen(),
+        ),
+        StatefulShellRoute.indexedStack(
+          builder: (context, state, navigationShell) {
+            return AppShell(navigationShell: navigationShell);
+          },
+          branches: [
+            StatefulShellBranch(
+              routes: [
+                GoRoute(
+                  path: '/search',
+                  builder: (context, state) => const SearchScreen(),
+                ),
+              ],
+            ),
+            StatefulShellBranch(
+              routes: [
+                GoRoute(
+                  path: '/library',
+                  builder: (context, state) => const LibraryScreen(),
+                ),
+              ],
+            ),
+            StatefulShellBranch(
+              routes: [
+                GoRoute(
+                  path: '/settings',
+                  builder: (context, state) => const SettingsScreen(),
+                ),
+              ],
+            ),
+          ],
+        ),
+        GoRoute(
+          path: '/now-playing',
+          builder: (context, state) => const NowPlayingScreen(),
+        ),
+      ],
+    );
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _router.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      unawaited(ref.read(playerProvider.notifier).savePartialOnPause());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp.router(
+      title: 'Music Recommender',
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple),
+        useMaterial3: true,
+      ),
+      routerConfig: _router,
+    );
+  }
+}
+
+/// Bottom navigation shell with Search, Library and Settings.
+class AppShell extends StatelessWidget {
+  const AppShell({super.key, required this.navigationShell});
+
+  final StatefulNavigationShell navigationShell;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: navigationShell,
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: navigationShell.currentIndex,
+        onDestinationSelected: (index) {
+          navigationShell.goBranch(
+            index,
+            initialLocation: index == navigationShell.currentIndex,
+          );
+        },
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.search), label: 'Search'),
+          NavigationDestination(
+            icon: Icon(Icons.library_music),
+            label: 'Library',
+          ),
+          NavigationDestination(icon: Icon(Icons.settings), label: 'Settings'),
+        ],
+      ),
+    );
+  }
+}

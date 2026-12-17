@@ -9,7 +9,7 @@ the device; the backend keeps no state between requests.
 ## Requirements
 
 - Python 3.11
-- Node.js and Flutter (only needed from v0.7 onwards)
+- Flutter 3.50+ (Dart 3.14), with the Android SDK and an emulator (only needed from v0.7 onwards)
 
 ## Setup
 
@@ -120,13 +120,70 @@ The taste model builds decayed taste vectors, splits positive events into 1-3 K-
 profiles, searches the full catalog with numpy cosine similarity, excludes tracks played in
 the last 24 hours or disliked in the last 30 days, and ranks by best profile similarity.
 
+## Flutter app (v0.7)
+
+The `mobile/` app stores all user data locally in a drift (SQLite) database and talks to
+the stateless backend for catalog search. Local tables: `listen_events` (the PLAN §6
+schema), `liked_tracks`, `settings` (favorite genres, backend URL, speed multiplier, local
+user id) and `cached_recommendations` (ready for v0.8).
+
+Run the app against a local backend:
+
+1. Generate the data artifacts (`ml/preprocess.py`, `ml/simulator.py`, `ml/recommender.py`).
+2. Start the backend from the repository root:
+
+   ```bash
+   uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
+   ```
+
+3. Start an Android emulator, e.g. `flutter emulators --launch <emulator_id>` (see
+   `flutter emulators`; create one with `flutter emulators --create`). Android emulators
+   reach the host at `10.0.2.2`, so the app defaults to `http://10.0.2.2:8000`. On a
+   physical device either use `adb reverse tcp:8000 tcp:8000` and set
+   `http://127.0.0.1:8000`, or enter your computer's LAN IP. The URL is editable in
+   Settings.
+4. Run the app:
+
+   ```bash
+   cd mobile
+   flutter pub get
+   flutter run
+   ```
+
+App tests and static analysis:
+
+```bash
+cd mobile
+flutter test
+flutter analyze
+```
+
+After changing the drift table definitions in `lib/db.dart`, regenerate `lib/db.g.dart` with
+`dart run build_runner build`.
+
+What is in v0.7:
+
+- Onboarding picks favorite genres and stores them locally.
+- Search calls `GET /tracks/search` on the backend and plays the selected track.
+- Now Playing runs the simulated player (no audio): a timer advances the position with a
+  1x, 10x or 60x speed setting; Skip, Like, Dislike and Replay record listening events with
+  the section 6 action and completion-ratio rules. Events are written when the track ends,
+  is skipped/disliked, is replayed, or when the app is paused/closed (partial listen saved).
+- Library shows liked tracks and the full persisted listening history; everything survives
+  an app restart.
+- Settings edits the backend URL, the playback speed and has Clear all data.
+
+Home recommendations, offline caching and demo-user import are intentionally left for v0.8.
+
 ## Tests
 
 ```bash
 pytest
+cd mobile && flutter test
 ```
 
-Tests live in `tests.py` at the repository root and do not require the dataset.
+Python tests live in `tests.py` at the repository root and do not require the dataset.
+Flutter tests live in `mobile/test/`.
 
 ## Project layout
 
@@ -154,6 +211,24 @@ git checkout -b restore-v0.1 v0.1   # continue working from it
 Never rewrite history or force-push.
 
 ## Version notes
+
+### v0.7 - Flutter app skeleton, local storage and simulated player
+
+- Flutter project in `mobile/` (Android) using `flutter_riverpod`, `dio`, `drift` and
+  `go_router`; code stays in `lib/main.dart`, `lib/db.dart`, `lib/api.dart`, `lib/player.dart`
+  and one file per screen in `lib/screens/`.
+- Local drift database with `listen_events`, `liked_tracks`, `settings` and
+  `cached_recommendations`; settings hold favorite genres, backend URL, speed multiplier and
+  the local user id.
+- Onboarding, Search (calls the backend), Now Playing with the simulated player (1x/10x/60x,
+  Skip, Like, Dislike, Replay), Library (liked tracks + history) and Settings (backend URL,
+  speed, Clear all data).
+- Event recording follows PLAN §6: completion ratio is `listened_ms / duration_ms`, early
+  skips, late skips, likes, dislikes and replays use the matching action, consecutive events
+  under 30 minutes share a session id, and app pause saves the partial listen.
+- Tests in `mobile/test/` cover event recording, completion ratios, action rules, sessions,
+  persistence across a restart, app-pause saving, onboarding, search and Clear all data
+  (18 tests passing); `flutter analyze` is clean. Verified on an Android 14 x86_64 emulator.
 
 ### v0.6 - Backend API, session adaptation, exploration and cold start
 
