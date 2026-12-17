@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import numpy as np
 import pandas as pd
@@ -31,6 +31,11 @@ DATA_DIR = ROOT / "data"
 MODEL_VERSION = "v0.6"
 MAX_EVENTS = 500
 MAX_LIMIT = 100
+MAX_ID_LENGTH = 128
+MAX_QUERY_LENGTH = 200
+MAX_GENRES = 20
+MAX_GENRE_LENGTH = 40
+MAX_SEED = 2**32 - 1
 
 EVENT_COLUMNS = [
     "event_id",
@@ -51,16 +56,16 @@ class Event(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    event_id: str = Field(min_length=1)
-    user_id: str = Field(min_length=1)
-    track_id: str = Field(min_length=1)
+    event_id: str = Field(min_length=1, max_length=MAX_ID_LENGTH)
+    user_id: str = Field(min_length=1, max_length=MAX_ID_LENGTH)
+    track_id: str = Field(min_length=1, max_length=MAX_ID_LENGTH)
     started_at: AwareDatetime
     listened_ms: int = Field(ge=0)
     duration_ms: int = Field(gt=0)
     completion_ratio: float = Field(ge=0.0, le=1.0)
     action: Literal["play", "skip", "like", "dislike", "replay"]
     source: Literal["recommendation", "search", "library"]
-    session_id: str = Field(min_length=1)
+    session_id: str = Field(min_length=1, max_length=MAX_ID_LENGTH)
 
     @model_validator(mode="after")
     def check_listened_ms(self) -> "Event":
@@ -77,10 +82,12 @@ class RecommendRequest(BaseModel):
 
     now: AwareDatetime
     limit: int = Field(default=20, ge=1, le=MAX_LIMIT)
-    session_id: str = Field(min_length=1)
+    session_id: str = Field(min_length=1, max_length=MAX_ID_LENGTH)
     events: list[Event] = Field(default_factory=list, max_length=MAX_EVENTS)
-    favorite_genres: list[str] = Field(default_factory=list)
-    seed: int | None = None
+    favorite_genres: list[
+        Annotated[str, Field(min_length=1, max_length=MAX_GENRE_LENGTH)]
+    ] = Field(default_factory=list, max_length=MAX_GENRES)
+    seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
 
 
 class TrackOut(BaseModel):
@@ -256,7 +263,7 @@ def create_app(state: CatalogState | None = None) -> FastAPI:
     @application.get("/tracks/search", response_model=list[TrackOut])
     def search_tracks(
         request: Request,
-        q: str = "",
+        q: str = Query(default="", max_length=MAX_QUERY_LENGTH),
         limit: int = Query(default=20, ge=1, le=MAX_LIMIT),
     ) -> list[dict]:
         """Case-insensitive substring search on track name or artist."""

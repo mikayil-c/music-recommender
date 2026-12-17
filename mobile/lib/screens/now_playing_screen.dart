@@ -10,6 +10,22 @@ import '../player.dart';
 class NowPlayingScreen extends ConsumerWidget {
   const NowPlayingScreen({super.key});
 
+  Future<void> _run(
+    BuildContext context,
+    Future<void> Function() action,
+  ) async {
+    try {
+      await action();
+    } catch (_) {
+      if (!context.mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not update playback')),
+      );
+    }
+  }
+
   String _statusLabel(PlaybackStatus status) {
     switch (status) {
       case PlaybackStatus.idle:
@@ -90,12 +106,13 @@ class NowPlayingScreen extends ConsumerWidget {
                         OutlinedButton.icon(
                           onPressed: state.eventRecorded
                               ? null
-                              : () => unawaited(player.skip()),
+                              : () => unawaited(_run(context, player.skip)),
                           icon: const Icon(Icons.skip_next),
                           label: const Text('Skip'),
                         ),
                         FilledButton.tonalIcon(
-                          onPressed: () => unawaited(player.toggleLike()),
+                          onPressed: () =>
+                              unawaited(_run(context, player.toggleLike)),
                           icon: Icon(
                             state.liked
                                 ? Icons.favorite
@@ -106,12 +123,13 @@ class NowPlayingScreen extends ConsumerWidget {
                         OutlinedButton.icon(
                           onPressed: state.eventRecorded
                               ? null
-                              : () => unawaited(player.dislike()),
+                              : () => unawaited(_run(context, player.dislike)),
                           icon: const Icon(Icons.thumb_down),
                           label: const Text('Dislike'),
                         ),
                         OutlinedButton.icon(
-                          onPressed: () => unawaited(player.replay()),
+                          onPressed: () =>
+                              unawaited(_run(context, player.replay)),
                           icon: const Icon(Icons.replay),
                           label: const Text('Replay'),
                         ),

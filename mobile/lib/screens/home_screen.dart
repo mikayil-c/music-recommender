@@ -83,10 +83,17 @@ final recommendationsProvider = FutureProvider<RecommendationsView>((
 });
 
 /// Home screen showing context-aware recommendations for the current time.
-class HomeScreen extends ConsumerWidget {
+class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
 
-  Future<void> _refresh(WidgetRef ref) async {
+  @override
+  ConsumerState<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends ConsumerState<HomeScreen> {
+  String? _openingTrackId;
+
+  Future<void> _refresh() async {
     ref.invalidate(recommendationsProvider);
     try {
       await ref.read(recommendationsProvider.future);
@@ -95,31 +102,42 @@ class HomeScreen extends ConsumerWidget {
     }
   }
 
-  Future<void> _openRecommendation(
-    BuildContext context,
-    WidgetRef ref,
-    Recommendation item,
-  ) async {
+  Future<void> _openRecommendation(Recommendation item) async {
+    if (_openingTrackId != null) {
+      return;
+    }
+    setState(() => _openingTrackId = item.trackId);
     try {
       final track = await ref.read(apiClientProvider).getTrack(item.trackId);
       await ref
           .read(playerProvider.notifier)
           .play(track, source: 'recommendation');
-      if (!context.mounted) {
+      if (!mounted) {
         return;
       }
       context.push('/now-playing');
     } on ApiException catch (error) {
-      if (!context.mounted) {
+      if (!mounted) {
         return;
       }
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('$error')));
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Could not start playback')));
+    } finally {
+      if (mounted) {
+        setState(() => _openingTrackId = null);
+      }
     }
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final bucket = timeBucketLabel(ref.watch(clockProvider)());
     final recommendations = ref.watch(recommendationsProvider);
     final hasActiveTrack = ref.watch(
@@ -138,7 +156,7 @@ class HomeScreen extends ConsumerWidget {
         ],
       ),
       body: RefreshIndicator(
-        onRefresh: () => _refresh(ref),
+        onRefresh: _refresh,
         child: recommendations.when(
           loading: () => _buildMessageList(
             context,
@@ -160,14 +178,14 @@ class HomeScreen extends ConsumerWidget {
                   Text('$error', textAlign: TextAlign.center),
                   const SizedBox(height: 12),
                   OutlinedButton(
-                    onPressed: () => unawaited(_refresh(ref)),
+                    onPressed: () => unawaited(_refresh()),
                     child: const Text('Retry'),
                   ),
                 ],
               ),
             ),
           ),
-          data: (view) => _buildContent(context, ref, view, bucket),
+          data: (view) => _buildContent(context, view, bucket),
         ),
       ),
     );
@@ -191,7 +209,6 @@ class HomeScreen extends ConsumerWidget {
 
   Widget _buildContent(
     BuildContext context,
-    WidgetRef ref,
     RecommendationsView view,
     String bucket,
   ) {
@@ -223,7 +240,8 @@ class HomeScreen extends ConsumerWidget {
           for (final item in view.recommendations)
             _RecommendationCard(
               item: item,
-              onTap: () => unawaited(_openRecommendation(context, ref, item)),
+              loading: _openingTrackId == item.trackId,
+              onTap: () => unawaited(_openRecommendation(item)),
             ),
         if (view.recommendations.isNotEmpty && view.fetchedAt != null)
           Padding(
@@ -308,9 +326,14 @@ class _OfflineBanner extends StatelessWidget {
 }
 
 class _RecommendationCard extends StatelessWidget {
-  const _RecommendationCard({required this.item, required this.onTap});
+  const _RecommendationCard({
+    required this.item,
+    required this.loading,
+    required this.onTap,
+  });
 
   final Recommendation item;
+  final bool loading;
   final VoidCallback onTap;
 
   @override
@@ -322,32 +345,41 @@ class _RecommendationCard extends StatelessWidget {
         leading: const CircleAvatar(child: Icon(Icons.music_note)),
         title: Text(item.trackName),
         subtitle: Text('${item.trackArtist} • ${item.playlistGenre}'),
-        trailing: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            if (item.explore)
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.tertiaryContainer,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Text(
-                  'Explore',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.onTertiaryContainer,
+        trailing: loading
+            ? const SizedBox(
+                width: 24,
+                height: 24,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (item.explore)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.tertiaryContainer,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        'Explore',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onTertiaryContainer,
+                        ),
+                      ),
+                    ),
+                  if (item.explore) const SizedBox(height: 4),
+                  Text(
+                    item.score.toStringAsFixed(2),
+                    style: theme.textTheme.labelSmall,
                   ),
-                ),
+                ],
               ),
-            if (item.explore) const SizedBox(height: 4),
-            Text(
-              item.score.toStringAsFixed(2),
-              style: theme.textTheme.labelSmall,
-            ),
-          ],
-        ),
-        onTap: onTap,
+        onTap: loading ? null : onTap,
       ),
     );
   }

@@ -24,6 +24,10 @@ class SettingsScreen extends ConsumerStatefulWidget {
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   late final TextEditingController _urlController;
+  bool _savingUrl = false;
+  bool _loadingDemoUsers = false;
+  bool _importingDemo = false;
+  bool _clearingData = false;
 
   @override
   void initState() {
@@ -40,6 +44,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _saveBackendUrl() async {
+    if (_savingUrl) {
+      return;
+    }
     final raw = _urlController.text.trim();
     var normalized = raw;
     while (normalized.endsWith('/')) {
@@ -58,16 +65,46 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       }
       return;
     }
-    await ref.read(settingsProvider.notifier).setBackendUrl(normalized);
-    if (!mounted) {
-      return;
+    setState(() => _savingUrl = true);
+    try {
+      await ref.read(settingsProvider.notifier).setBackendUrl(normalized);
+      if (!mounted) {
+        return;
+      }
+      _urlController.text = normalized;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Backend URL saved')));
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not save the backend URL')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _savingUrl = false);
+      }
     }
-    _urlController.text = normalized;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('Backend URL saved')));
+  }
+
+  Future<void> _setSpeed(int multiplier) async {
+    try {
+      await ref.read(settingsProvider.notifier).setSpeedMultiplier(multiplier);
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not save playback speed')),
+      );
+    }
   }
 
   Future<void> _clearAllData() async {
+    if (_clearingData) {
+      return;
+    }
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -91,15 +128,33 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     if (confirmed != true) {
       return;
     }
-    await ref.read(settingsProvider.notifier).clearAllData();
-    ref.read(playerProvider.notifier).clear();
-    if (!mounted) {
-      return;
+    setState(() => _clearingData = true);
+    try {
+      await ref.read(settingsProvider.notifier).clearAllData();
+      ref.read(playerProvider.notifier).clear();
+      if (!mounted) {
+        return;
+      }
+      context.go('/onboarding');
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not clear local data')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _clearingData = false);
+      }
     }
-    context.go('/onboarding');
   }
 
   Future<void> _chooseDemoUser() async {
+    if (_loadingDemoUsers || _importingDemo) {
+      return;
+    }
+    setState(() => _loadingDemoUsers = true);
     final List<DemoUser> users;
     try {
       users = await ref.read(demoUsersAssetProvider.future);
@@ -111,6 +166,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         const SnackBar(content: Text('Cannot load bundled demo users')),
       );
       return;
+    } finally {
+      if (mounted) {
+        setState(() => _loadingDemoUsers = false);
+      }
     }
     if (!mounted) {
       return;
@@ -147,19 +206,33 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     if (selected == null) {
       return;
     }
-    ref.read(playerProvider.notifier).clear();
-    await ref.read(settingsProvider.notifier).importDemoUser(selected);
-    if (!mounted) {
-      return;
-    }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Imported ${selected.userId} (${selected.events.length} events)',
+    setState(() => _importingDemo = true);
+    try {
+      ref.read(playerProvider.notifier).clear();
+      await ref.read(settingsProvider.notifier).importDemoUser(selected);
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Imported ${selected.userId} (${selected.events.length} events)',
+          ),
         ),
-      ),
-    );
-    context.go('/home');
+      );
+      context.go('/home');
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not import the demo user')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _importingDemo = false);
+      }
+    }
   }
 
   @override
@@ -188,8 +261,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           Align(
             alignment: Alignment.centerRight,
             child: FilledButton(
-              onPressed: () => unawaited(_saveBackendUrl()),
-              child: const Text('Save'),
+              onPressed: _savingUrl ? null : () => unawaited(_saveBackendUrl()),
+              child: _savingUrl
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Save'),
             ),
           ),
           const Divider(height: 32),
@@ -207,11 +286,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             selected: {selectedSpeed},
             onSelectionChanged: (selection) {
               if (selection.isNotEmpty) {
-                unawaited(
-                  ref
-                      .read(settingsProvider.notifier)
-                      .setSpeedMultiplier(selection.first),
-                );
+                unawaited(_setSpeed(selection.first));
               }
             },
           ),
@@ -232,9 +307,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           Text('Demo data', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),
           OutlinedButton.icon(
-            onPressed: () => unawaited(_chooseDemoUser()),
-            icon: const Icon(Icons.download),
-            label: const Text('Import demo user'),
+            onPressed: (_loadingDemoUsers || _importingDemo)
+                ? null
+                : () => unawaited(_chooseDemoUser()),
+            icon: (_loadingDemoUsers || _importingDemo)
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.download),
+            label: Text(
+              _importingDemo
+                  ? 'Importing...'
+                  : _loadingDemoUsers
+                  ? 'Loading demo users...'
+                  : 'Import demo user',
+            ),
           ),
           const Divider(height: 32),
           Text('Local data', style: Theme.of(context).textTheme.titleMedium),
@@ -243,13 +332,19 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             style: OutlinedButton.styleFrom(
               foregroundColor: Theme.of(context).colorScheme.error,
             ),
-            onPressed: () => unawaited(_clearAllData()),
-            icon: const Icon(Icons.delete_forever),
-            label: const Text('Clear all data'),
+            onPressed: _clearingData ? null : () => unawaited(_clearAllData()),
+            icon: _clearingData
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.delete_forever),
+            label: Text(_clearingData ? 'Clearing...' : 'Clear all data'),
           ),
           const SizedBox(height: 24),
           Center(
-            child: Text('v0.8', style: Theme.of(context).textTheme.bodySmall),
+            child: Text('v0.9', style: Theme.of(context).textTheme.bodySmall),
           ),
         ],
       ),

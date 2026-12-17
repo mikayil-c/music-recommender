@@ -1218,12 +1218,17 @@ def cold_start_recommendations(
             -tracks["track_popularity"].to_numpy(dtype=np.float64),
         )
     )
+    genres_to_fill = set(base_genres)
     for position in order:
         row = int(position)
-        genre = str(tracks.iloc[row]["playlist_genre"])
+        genre = genres[row]
         rows = top_per_genre.get(genre)
         if rows is not None and len(rows) < COLD_START_TOP_PER_GENRE:
             rows.append(row)
+            if len(rows) == COLD_START_TOP_PER_GENRE:
+                genres_to_fill.discard(genre)
+                if not genres_to_fill:
+                    break
 
     round_robin: list[int] = []
     round_index = 0

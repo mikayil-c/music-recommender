@@ -14,6 +14,7 @@ class OnboardingScreen extends ConsumerStatefulWidget {
 
 class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
   final Set<String> _selected = <String>{};
+  bool _saving = false;
 
   String _genreLabel(String genre) {
     switch (genre) {
@@ -28,14 +29,28 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
 
   Future<void> _continue() async {
     final genres = kGenreOptions.where(_selected.contains).toList();
-    if (genres.isEmpty) {
+    if (genres.isEmpty || _saving) {
       return;
     }
-    await ref.read(settingsProvider.notifier).completeOnboarding(genres);
-    if (!mounted) {
-      return;
+    setState(() => _saving = true);
+    try {
+      await ref.read(settingsProvider.notifier).completeOnboarding(genres);
+      if (!mounted) {
+        return;
+      }
+      context.go('/home');
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not save your favorite genres')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
     }
-    context.go('/home');
   }
 
   @override
@@ -85,8 +100,14 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
               SizedBox(
                 width: double.infinity,
                 child: FilledButton(
-                  onPressed: _selected.isEmpty ? null : _continue,
-                  child: const Text('Continue'),
+                  onPressed: _selected.isEmpty || _saving ? null : _continue,
+                  child: _saving
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Text('Continue'),
                 ),
               ),
             ],

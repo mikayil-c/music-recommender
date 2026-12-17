@@ -1,5 +1,7 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
+import 'package:dio/dio.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
@@ -20,11 +22,12 @@ const AppSettings testSettings = AppSettings(
 );
 
 class _FakeRecommenderApi extends ApiClient {
-  _FakeRecommenderApi({this.response, this.error})
+  _FakeRecommenderApi({this.response, this.error, this.getTrackError})
     : super(baseUrl: 'http://fake');
 
   RecommendResponse? response;
   ApiException? error;
+  ApiException? getTrackError;
   int recommendCalls = 0;
   DateTime? lastNow;
   String? lastSessionId;
@@ -63,6 +66,10 @@ class _FakeRecommenderApi extends ApiClient {
 
   @override
   Future<Track> getTrack(String trackId) async {
+    final failure = getTrackError;
+    if (failure != null) {
+      throw failure;
+    }
     return Track(
       trackId: trackId,
       trackName: 'Track $trackId',
@@ -71,6 +78,30 @@ class _FakeRecommenderApi extends ApiClient {
       durationMs: 100000,
     );
   }
+}
+
+class _StubAdapter implements HttpClientAdapter {
+  _StubAdapter(this.response);
+
+  final ResponseBody response;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    return response;
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+Dio stubDio(ResponseBody response) {
+  final dio = Dio(BaseOptions(baseUrl: 'http://fake'));
+  dio.httpClientAdapter = _StubAdapter(response);
+  return dio;
 }
 
 Future<ProviderContainer> pumpApp(
@@ -171,6 +202,109 @@ void main() {
     );
     expect(withoutSeed.containsKey('seed'), isFalse);
     expect(withoutSeed['limit'], 20);
+  });
+
+  test(
+    'ApiClient maps malformed responses and HTTP errors to ApiException',
+    () async {
+      final now = DateTime(2026, 12, 17, 8, 30);
+      final malformed = ApiClient(
+        baseUrl: 'http://fake',
+        dio: stubDio(
+          ResponseBody.fromString(
+            jsonEncode({
+              'recommendations': [
+                {'track_id': 'track-1'},
+              ],
+            }),
+            200,
+            headers: const {
+              Headers.contentTypeHeader: [Headers.jsonContentType],
+            },
+          ),
+        ),
+      );
+      await expectLater(
+        malformed.recommend(
+          now: now,
+          sessionId: 'ses-1',
+          events: const [],
+          favoriteGenres: const [],
+        ),
+        throwsA(
+          isA<ApiException>().having(
+            (error) => error.message,
+            'message',
+            'Backend returned an invalid response',
+          ),
+        ),
+      );
+
+      final rejected = ApiClient(
+        baseUrl: 'http://fake',
+        dio: stubDio(
+          ResponseBody.fromString(
+            jsonEncode({'detail': 'bad input'}),
+            422,
+            headers: const {
+              Headers.contentTypeHeader: [Headers.jsonContentType],
+            },
+          ),
+        ),
+      );
+      await expectLater(
+        rejected.recommend(
+          now: now,
+          sessionId: 'ses-1',
+          events: const [],
+          favoriteGenres: const [],
+        ),
+        throwsA(
+          isA<ApiException>().having(
+            (error) => error.message,
+            'message',
+            'Backend rejected the request (HTTP 422)',
+          ),
+        ),
+      );
+    },
+  );
+
+  testWidgets('home shows a snackbar when opening a recommendation fails', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final api = _FakeRecommenderApi(
+      response: const RecommendResponse(
+        modelVersion: 'v0.6',
+        recommendations: [
+          Recommendation(
+            trackId: 'track-1',
+            trackName: 'Morning Song',
+            trackArtist: 'Artist One',
+            playlistGenre: 'pop',
+            score: 0.91,
+            explore: false,
+          ),
+        ],
+      ),
+      getTrackError: const ApiException('Cannot reach backend'),
+    );
+    final container = await pumpApp(
+      tester,
+      db: db,
+      api: api,
+      clock: () => DateTime(2026, 12, 17, 8, 30),
+    );
+
+    await tester.tap(find.text('Morning Song'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Cannot reach backend'), findsOneWidget);
+    expect(find.text('Now Playing'), findsNothing);
+    expect(find.text('Morning Song'), findsOneWidget);
+
+    await disposeApp(tester, db, container);
   });
 
   test(
