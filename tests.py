@@ -1164,6 +1164,29 @@ def test_backend_recommend_validates_input() -> None:
             make_recommend_payload(now="2026-10-10T12:00:00")
         )
         invalid_payloads.append(make_recommend_payload(session_id=""))
+        invalid_payloads.append(
+            make_recommend_payload(session_id="s" * (backend.MAX_ID_LENGTH + 1))
+        )
+        invalid_payloads.append(make_recommend_payload(seed=-1))
+        invalid_payloads.append(make_recommend_payload(seed=backend.MAX_SEED + 1))
+        invalid_payloads.append(
+            make_recommend_payload(
+                favorite_genres=[
+                    f"genre-{index}" for index in range(backend.MAX_GENRES + 1)
+                ]
+            )
+        )
+        invalid_payloads.append(
+            make_recommend_payload(
+                favorite_genres=["g" * (backend.MAX_GENRE_LENGTH + 1)]
+            )
+        )
+        invalid_payloads.append(make_recommend_payload(favorite_genres=[""]))
+        long_event = make_api_event()
+        long_event["event_id"] = "e" * (backend.MAX_ID_LENGTH + 1)
+        invalid_payloads.append(
+            make_recommend_payload(events=[long_event])
+        )
 
         missing_field_event = make_api_event()
         del missing_field_event["user_id"]
@@ -1188,6 +1211,13 @@ def test_backend_recommend_validates_input() -> None:
 
         assert (
             client.get("/tracks/search", params={"limit": 0}).status_code
+            == 422
+        )
+        assert (
+            client.get(
+                "/tracks/search",
+                params={"q": "q" * (backend.MAX_QUERY_LENGTH + 1)},
+            ).status_code
             == 422
         )
         assert (
