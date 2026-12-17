@@ -120,7 +120,7 @@ The taste model builds decayed taste vectors, splits positive events into 1-3 K-
 profiles, searches the full catalog with numpy cosine similarity, excludes tracks played in
 the last 24 hours or disliked in the last 30 days, and ranks by best profile similarity.
 
-## Flutter app (v0.7)
+## Flutter app (v0.7+)
 
 The `mobile/` app stores all user data locally in a drift (SQLite) database and talks to
 the stateless backend for catalog search. Local tables: `listen_events` (the PLAN §6
@@ -173,7 +173,27 @@ What is in v0.7:
   an app restart.
 - Settings edits the backend URL, the playback speed and has Clear all data.
 
-Home recommendations, offline caching and demo-user import are intentionally left for v0.8.
+What is in v0.8:
+
+- Home is the default tab after onboarding. It shows "Recommended for you now" and the
+  current time-bucket label (`Morning`, `Afternoon`, `Evening`, `Night`), plus each track's
+  score and an `Explore` badge on exploratory picks.
+- Home sends the last 500 local events, the current local time, the active session id
+  (the latest event's session while it is under 30 minutes old, otherwise a new one) and
+  favorite genres to `POST /recommend`. Tapping a recommendation looks up its metadata via
+  `GET /tracks/{track_id}` and plays it with source `recommendation`.
+- Successful responses replace the on-device `cached_recommendations` table. When the
+  backend is unreachable, Home shows the cached list with an `Offline - showing cached
+  recommendations` banner. Pull down to refresh.
+- Settings has **Import demo user**, which loads the bundled asset
+  `mobile/assets/demo_users.json` (a copy of the `data/demo_users.json` export from
+  `ml/simulator.py`; regenerate it with
+  `Copy-Item data/demo_users.json mobile/assets/demo_users.json` on Windows or
+  `cp data/demo_users.json mobile/assets/demo_users.json` elsewhere), replaces local
+  events/likes/cache with the chosen simulated user's history and adopts their user id and
+  favorite genres.
+- Demo screenshots of the same imported user in the morning and evening are committed in
+  `reports/screenshots/` (`home_morning.png`, `home_evening.png`).
 
 ## Tests
 
@@ -194,7 +214,7 @@ ml/simulator.py     synthetic users and listening histories
 ml/recommender.py   taste candidates, ranker and extra layers (v0.6)
 ml/evaluate.py      time split, ranking metrics, baselines, ablation and layers (v0.6)
 backend/main.py     stateless FastAPI app (v0.6)
-mobile/             Flutter app (v0.7)
+mobile/             Flutter app (v0.8)
 tests.py            pytest suite
 reports/            committed metrics and plots
 ```
@@ -211,6 +231,27 @@ git checkout -b restore-v0.1 v0.1   # continue working from it
 Never rewrite history or force-push.
 
 ## Version notes
+
+### v0.8 - Recommendation integration and demo user import
+
+- New `HomeScreen` (`mobile/lib/screens/home_screen.dart`) is the default tab after
+  onboarding. It shows "Recommended for you now", the current time-bucket label, per-track
+  scores and an `Explore` badge for exploratory tracks, with pull-to-refresh.
+- `ApiClient.recommend` posts the last 500 local events, local `now`, active session id
+  (latest event session under 30 minutes old, otherwise a new id) and favorite genres to
+  `/recommend`; tapping a recommendation plays it with source `recommendation` after
+  looking up its duration via `GET /tracks/{id}`.
+- Responses are cached in the existing local `cached_recommendations` table. If the backend
+  is unreachable, Home renders the cached list with an offline banner (`Offline - showing
+  cached recommendations`); no cached items shows an empty offline message.
+- Settings adds **Import demo user** from the bundled `mobile/assets/demo_users.json`
+  export (3 users, 1,898-2,496 events each). Import replaces local events, liked tracks and
+  cache in one transaction and adopts the demo user's id and favorite genres.
+- `reports/screenshots/home_morning.png` and `home_evening.png` show the same imported
+  demo user with visibly different morning and evening recommendations.
+- Tests cover time-bucket boundaries, request payload building, active session ids,
+  successful fetch + caching + explore badge, offline cache fallback, pull-to-refresh,
+  and demo user import (25 Flutter tests passing, `flutter analyze` clean).
 
 ### v0.7 - Flutter app skeleton, local storage and simulated player
 

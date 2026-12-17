@@ -40,6 +40,21 @@ class _FakeApiClient extends ApiClient {
       orElse: () => throw const ApiException('Track not found'),
     );
   }
+
+  @override
+  Future<RecommendResponse> recommend({
+    required DateTime now,
+    required String sessionId,
+    required List<ListenEvent> events,
+    required List<String> favoriteGenres,
+    int limit = 20,
+    int? seed,
+  }) async {
+    return const RecommendResponse(
+      modelVersion: 'v0.6',
+      recommendations: <Recommendation>[],
+    );
+  }
 }
 
 const AppSettings onboardedSettings = AppSettings(
@@ -94,7 +109,7 @@ void main() {
     await tester.tap(find.text('Continue'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Search'), findsWidgets);
+    expect(find.text('Recommended for you now'), findsOneWidget);
     final saved = await db.loadOrCreateSettings();
     expect(saved.favoriteGenres, ['pop']);
     expect(saved.userId, 'user-1');
@@ -115,6 +130,8 @@ void main() {
       catalog: [sampleTrack],
     );
 
+    await tester.tap(find.text('Search'));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'test');
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pumpAndSettle();
@@ -155,6 +172,8 @@ void main() {
       catalog: [sampleTrack],
     );
 
+    await tester.tap(find.text('Search'));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'test');
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pumpAndSettle();
