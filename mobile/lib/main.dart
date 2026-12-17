@@ -16,7 +16,13 @@ import 'screens/settings_screen.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final database = AppDatabase();
-  final settings = await database.loadOrCreateSettings();
+  final AppSettings settings;
+  try {
+    settings = await database.loadOrCreateSettings();
+  } catch (_) {
+    runApp(const _StartupErrorApp());
+    return;
+  }
   runApp(
     ProviderScope(
       overrides: [
@@ -26,6 +32,41 @@ Future<void> main() async {
       child: const MusicApp(),
     ),
   );
+}
+
+/// Fallback screen shown when the local database cannot be opened.
+class _StartupErrorApp extends StatelessWidget {
+  const _StartupErrorApp();
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Music Recommender',
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple),
+        useMaterial3: true,
+      ),
+      home: Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: const [
+                Icon(Icons.error_outline, size: 48),
+                SizedBox(height: 12),
+                Text(
+                  'Could not open local storage. '
+                  'Restart the app or reinstall it.',
+                  textAlign: TextAlign.center,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// Root widget with router and app lifecycle handling.

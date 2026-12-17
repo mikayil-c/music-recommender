@@ -183,6 +183,10 @@ class ApiClient {
           .toList();
     } on DioException catch (error) {
       throw ApiException(_describe(error));
+    } on ApiException {
+      rethrow;
+    } catch (_) {
+      throw const ApiException('Backend returned an invalid response');
     }
   }
 
@@ -195,6 +199,10 @@ class ApiClient {
       return Track.fromJson(response.data!);
     } on DioException catch (error) {
       throw ApiException(_describe(error));
+    } on ApiException {
+      rethrow;
+    } catch (_) {
+      throw const ApiException('Backend returned an invalid response');
     }
   }
 
@@ -222,16 +230,27 @@ class ApiClient {
       return RecommendResponse.fromJson(response.data!);
     } on DioException catch (error) {
       throw ApiException(_describe(error));
+    } on ApiException {
+      rethrow;
+    } catch (_) {
+      throw const ApiException('Backend returned an invalid response');
     }
   }
 
   String _describe(DioException error) {
     final status = error.response?.statusCode;
+    if (status == 422) {
+      return 'Backend rejected the request (HTTP 422)';
+    }
+    if (status != null && status >= 500) {
+      return 'Backend error (HTTP $status)';
+    }
     if (status != null) {
       return 'Backend returned HTTP $status';
     }
     if (error.type == DioExceptionType.connectionTimeout ||
-        error.type == DioExceptionType.receiveTimeout) {
+        error.type == DioExceptionType.receiveTimeout ||
+        error.type == DioExceptionType.sendTimeout) {
       return 'Backend request timed out';
     }
     return 'Cannot reach backend';

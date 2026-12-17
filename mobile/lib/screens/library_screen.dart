@@ -31,11 +31,20 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       playlistGenre: genre,
       durationMs: durationMs,
     );
-    await ref.read(playerProvider.notifier).play(track, source: 'library');
-    if (!mounted) {
-      return;
+    try {
+      await ref.read(playerProvider.notifier).play(track, source: 'library');
+      if (!mounted) {
+        return;
+      }
+      context.push('/now-playing');
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Could not start playback')));
     }
-    context.push('/now-playing');
   }
 
   @override
@@ -63,7 +72,10 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     final liked = ref.watch(likedTracksProvider);
     return liked.when(
       loading: () => const Center(child: CircularProgressIndicator()),
-      error: (error, stackTrace) => Center(child: Text('$error')),
+      error: (error, stackTrace) => _LibraryError(
+        message: '$error',
+        onRetry: () => ref.invalidate(likedTracksProvider),
+      ),
       data: (tracks) {
         if (tracks.isEmpty) {
           return const Center(child: Text('No liked tracks yet.'));
@@ -98,7 +110,10 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     final history = ref.watch(listenHistoryProvider);
     return history.when(
       loading: () => const Center(child: CircularProgressIndicator()),
-      error: (error, stackTrace) => Center(child: Text('$error')),
+      error: (error, stackTrace) => _LibraryError(
+        message: '$error',
+        onRetry: () => ref.invalidate(listenHistoryProvider),
+      ),
       data: (events) {
         if (events.isEmpty) {
           return const Center(child: Text('No listening history yet.'));
@@ -109,6 +124,32 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           itemBuilder: (context, index) => _HistoryTile(event: events[index]),
         );
       },
+    );
+  }
+}
+
+class _LibraryError extends StatelessWidget {
+  const _LibraryError({required this.message, required this.onRetry});
+
+  final String message;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.error_outline, size: 48),
+            const SizedBox(height: 12),
+            Text(message, textAlign: TextAlign.center),
+            const SizedBox(height: 12),
+            OutlinedButton(onPressed: onRetry, child: const Text('Retry')),
+          ],
+        ),
+      ),
     );
   }
 }
