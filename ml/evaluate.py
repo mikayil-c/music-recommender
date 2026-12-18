@@ -1,8 +1,9 @@
 """Evaluation protocol, baselines, context ranker and extra layers.
 
 Run from the repository root with `python ml/evaluate.py`.
-Requires preprocessing, simulator and ranker outputs (v0.1, v0.2, v0.5).
-Writes `reports/eval_v0.6.json` and `reports/eval_v0.6.md`.
+Requires the preprocessing, simulator and ranker artifacts.
+Writes `reports/eval_v1.0.json`, `reports/eval_v1.0.md`,
+`reports/eval_v1.0_ranking.png` and `reports/eval_v1.0_auc.png`.
 """
 
 from __future__ import annotations
@@ -12,6 +13,11 @@ import math
 from pathlib import Path
 from typing import Iterable, Sequence
 
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
@@ -36,7 +42,7 @@ BUCKET_START_HOUR = {"morning": 5, "afternoon": 12, "evening": 17, "night": 22}
 BUCKET_LENGTH_HOURS = {"morning": 7, "afternoon": 5, "evening": 5, "night": 7}
 BUCKET_ORDER = common.BUCKET_ORDER
 
-REPORT_VERSION = "v0.6"
+REPORT_VERSION = "v1.0"
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
 REPORTS_DIR = ROOT / "reports"
@@ -45,6 +51,18 @@ EVENTS_FILE = DATA_DIR / "sim_events.parquet"
 USERS_FILE = DATA_DIR / "sim_users.json"
 JSON_REPORT = REPORTS_DIR / f"eval_{REPORT_VERSION}.json"
 MD_REPORT = REPORTS_DIR / f"eval_{REPORT_VERSION}.md"
+RANKING_PLOT = REPORTS_DIR / f"eval_{REPORT_VERSION}_ranking.png"
+AUC_PLOT = REPORTS_DIR / f"eval_{REPORT_VERSION}_auc.png"
+
+MODEL_LABELS = {
+    "random": "Random",
+    "popularity": "Popularity",
+    "taste": "Taste",
+    "full": "Full",
+    "full_layers": "Full + layers",
+    "ablation": "Light ablation",
+    "strict": "Strict ablation",
+}
 
 
 def hits_at_k(
@@ -516,15 +534,6 @@ def write_reports(
     ) + " | Hits@10 | Hits@20 |"
     separator = "|---|" + "---|" * (2 * len(K_VALUES)) + "---|---|"
 
-    model_labels = {
-        "random": "Random",
-        "popularity": "Popularity",
-        "taste": "Taste",
-        "full": "Full",
-        "full_layers": "Full + layers",
-        "ablation": "Ablation",
-        "strict": "Strict",
-    }
     lines = [
         f"# Evaluation {REPORT_VERSION} - context-aware ranker with extra layers",
         "",
@@ -563,7 +572,7 @@ def write_reports(
         "ranked by best profile similarity. No context and no ranker.",
         "- **Full** (d): the same stage 1 candidates, re-ranked by the LightGBM "
         "classifier using context, user, track, session and taste-profile features.",
-        "- **Full + layers**: the same full ranking with the v0.6 exploration layer "
+        "- **Full + layers**: the same full ranking with the exploration layer "
         f"applied (15% of slots rounded, seed {result['random_seed']}): trailing "
         "slots are replaced with popularity-weighted random tracks outside the "
         "user's top 3 genres. Session adaptation is inactive at a fresh query "
@@ -589,7 +598,7 @@ def write_reports(
             for k in K_VALUES
         )
         hits = result["hit_counts"][model]
-        label = model_labels.get(model, model.capitalize())
+        label = MODEL_LABELS.get(model, model.capitalize())
         lines.append(
             f"| {label} | {cells} | "
             f"{hits['recall@10']:,} | {hits['recall@20']:,} |"
@@ -644,6 +653,12 @@ def write_reports(
         f"- Training positive rate: {ranker['training_positive_rate']:.4f}",
         f"- Features: {ranker['features']} full, {ranker['ablation_features']} "
         f"light ablation, {ranker['strict_ablation_features']} strict ablation",
+        "",
+        "## Plots",
+        "",
+        f"![Ranking quality by model](eval_{REPORT_VERSION}_ranking.png)",
+        "",
+        f"![Completion prediction AUC](eval_{REPORT_VERSION}_auc.png)",
     ]
 
     text = "\n".join(lines) + "\n"
@@ -651,8 +666,52 @@ def write_reports(
     return text
 
 
+def write_plots(
+    result: dict,
+    ranking_path: Path = RANKING_PLOT,
+    auc_path: Path = AUC_PLOT,
+) -> list[Path]:
+    """Write the final ranking and AUC bar charts, returning their paths."""
+    ranking_path.parent.mkdir(parents=True, exist_ok=True)
+    model_keys = list(result["models"])
+    labels = [MODEL_LABELS.get(model, model.capitalize()) for model in model_keys]
+
+    figure, axes = plt.subplots(1, 2, figsize=(12, 5), sharey=True)
+    for axis, metric in zip(axes, ("recall@20", "ndcg@20")):
+        values = [result["models"][model][metric] for model in model_keys]
+        bars = axis.barh(labels, values, color="#2a6f97")
+        axis.set_title(metric.upper())
+        axis.set_xlabel("Score")
+        axis.bar_label(bars, fmt="%.4f", padding=2, fontsize=8)
+        axis.invert_yaxis()
+    figure.suptitle(
+        f"Final ranking evaluation {REPORT_VERSION} "
+        f"({result['queries']:,} queries, K=20)"
+    )
+    figure.tight_layout()
+    figure.savefig(ranking_path, dpi=100)
+    plt.close(figure)
+
+    auc = result["auc"]
+    auc_labels = ["Full", "Light ablation", "Strict ablation"]
+    auc_values = [auc["full"], auc["ablation"], auc["strict"]]
+    figure, axis = plt.subplots(figsize=(7, 4))
+    bars = axis.bar(auc_labels, auc_values, color="#2a6f97")
+    axis.set_ylim(0.5, 0.75)
+    axis.set_ylabel("ROC-AUC")
+    axis.set_title(
+        f"Completion prediction {REPORT_VERSION} ({auc['rows']:,} test events)"
+    )
+    axis.bar_label(bars, fmt="%.4f", padding=2)
+    figure.tight_layout()
+    figure.savefig(auc_path, dpi=100)
+    plt.close(figure)
+
+    return [ranking_path, auc_path]
+
+
 def main() -> None:
-    """Run the evaluation and write both reports."""
+    """Run the evaluation and write both reports and the final plots."""
     if not TRACKS_FILE.exists() or not EVENTS_FILE.exists():
         raise FileNotFoundError(
             "Missing evaluation inputs. Run ml/preprocess.py and ml/simulator.py first."
@@ -682,10 +741,13 @@ def main() -> None:
         favorite_genres,
     )
     report = write_reports(result)
+    plots = write_plots(result)
 
     print(report)
     print(f"Wrote {JSON_REPORT.relative_to(ROOT).as_posix()}")
     print(f"Wrote {MD_REPORT.relative_to(ROOT).as_posix()}")
+    for plot in plots:
+        print(f"Wrote {plot.relative_to(ROOT).as_posix()}")
 
 
 if __name__ == "__main__":

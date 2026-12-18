@@ -324,6 +324,34 @@ def test_roc_auc_hand_computed() -> None:
     assert math.isnan(ev.roc_auc([1, 1], [0.9, 0.1]))
 
 
+def test_write_plots_creates_ranking_and_auc_charts(tmp_path: Path) -> None:
+    models = (
+        "random",
+        "popularity",
+        "taste",
+        "full",
+        "full_layers",
+        "ablation",
+        "strict",
+    )
+    result = {
+        "models": {
+            model: {"recall@20": 0.01, "ndcg@20": 0.005} for model in models
+        },
+        "auc": {"full": 0.70, "ablation": 0.69, "strict": 0.65, "rows": 1000},
+        "queries": 10,
+    }
+    ranking_path = tmp_path / "ranking.png"
+    auc_path = tmp_path / "auc.png"
+
+    paths = ev.write_plots(result, ranking_path, auc_path)
+
+    assert paths == [ranking_path, auc_path]
+    for path in paths:
+        assert path.exists()
+        assert path.stat().st_size > 0
+
+
 def test_time_split_uses_earliest_days_for_training() -> None:
     events = make_split_events()
     train, test = ev.split_train_test(events, train_fraction=0.8)
@@ -1054,7 +1082,7 @@ def test_backend_endpoints_work() -> None:
     with TestClient(app) as client:
         health = client.get("/health")
         assert health.status_code == 200
-        assert health.json() == {"status": "ok", "model_version": "v0.6"}
+        assert health.json() == {"status": "ok", "model_version": "v1.0"}
         assert client.get("/docs").status_code == 200
         assert client.get("/openapi.json").status_code == 200
 
@@ -1108,7 +1136,7 @@ def test_backend_endpoints_work() -> None:
         cold = client.post("/recommend", json=cold_payload)
         assert cold.status_code == 200
         body = cold.json()
-        assert body["model_version"] == "v0.6"
+        assert body["model_version"] == "v1.0"
         assert len(body["recommendations"]) == 20
         assert sum(item["explore"] for item in body["recommendations"]) == 3
         assert all(
