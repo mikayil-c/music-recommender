@@ -90,6 +90,34 @@ events. It never logs, caches or writes request data to disk (covered by
 model artifacts in `data/`. The local development server uses plain HTTP and open CORS —
 put it behind HTTPS and restrict origins before exposing it outside local development.
 
+## Design decisions
+
+- **Why two stages.** Stage 1 narrows the 26k-track catalog to about 200 candidates with
+  cosine similarity over interpretable audio/genre vectors. Stage 2 runs the LightGBM
+  ranker only on those candidates, so a request stays fast while the ranker can use rich
+  context features. Scoring the whole catalog with the ranker on every request would be
+  slower and would waste model capacity on clearly irrelevant tracks.
+- **Why time decay.** Taste is not static: a like from months ago should matter less than
+  a like from last week, and a bad skip should fade faster than a positive signal.
+  Positive weights use a 30-day half-life and negative weights a 10-day half-life, so the
+  profile follows recent behaviour without overreacting to one bad session.
+- **Why per-time-bucket skip statistics.** Skipping a calm track in the morning does not
+  mean the user dislikes it at night. Early skips (first 5 s) are stored per
+  (user, track, time bucket), and the ranker also sees per-bucket completion rates and
+  context means, so a skip teaches the model about that context instead of globally
+  down-ranking the track.
+- **Why a stateless backend.** All history lives in the device's SQLite database; each
+  `/recommend` request carries the last 500 events and the server rebuilds the profile in
+  memory for that request only. This keeps deployment simple (no database, no accounts,
+  no cleanup jobs) and leaves the server nothing to leak or lose. The cost is a larger
+  request payload and repeated feature computation per request, which the measured
+  ~170 ms latency covers for local/demo use.
+- **Why simulated data.** The Kaggle dataset has no listening history, so the project
+  ships a simulator with hidden personas, time-of-day targets and realistic
+  completion/skip behaviour. This makes the whole pipeline reproducible end to end, but
+  every quality metric measures how well the model learns the simulator's rules, not
+  real-world listening behaviour.
+
 ## Preprocessing (v0.1)
 
 ```bash
@@ -151,7 +179,7 @@ uvicorn backend.main:app --reload
 Loads `data/tracks.parquet`, `data/track_vectors.npy`, `data/track_index.json` and
 `data/ranker.joblib` read-only at startup. Endpoints:
 
-- `GET /health` -> `{"status": "ok", "model_version": "v0.6"}`
+- `GET /health` -> `{"status": "ok", "model_version": "v1.0"}`
 - `GET /tracks/search?q=&limit=20` -> case-insensitive substring match on track name or artist, ordered by popularity
 - `GET /tracks/{track_id}` -> track metadata
 - `GET /tracks/{track_id}/similar?limit=10` -> cosine nearest tracks
@@ -159,18 +187,20 @@ Loads `data/tracks.parquet`, `data/track_vectors.npy`, `data/track_index.json` a
 
 CORS is enabled for local development, requests are validated with pydantic (bad input returns
 422), and interactive docs are at `http://127.0.0.1:8000/docs`. The server never stores or
-logs request events; `/recommend` returns in about 0.12-0.17 seconds for a 500-event history
-on the development laptop.
+logs request events; `/recommend` returns in about 0.17 seconds for a 500-event history
+on the development laptop (`reports/perf_v0.9.md`).
 
-## Evaluation (v0.6)
+## Evaluation (v0.6, final report v1.0)
 
 ```bash
 python ml/evaluate.py
 ```
 
-Requires the preprocessing, simulator and ranker outputs. Uses seed `42` and writes
-`reports/eval_v0.6.json` and `reports/eval_v0.6.md`. Previous reports (`eval_v0.3` to
-`eval_v0.5`) are kept.
+Requires the preprocessing, simulator and ranker outputs. Uses seed `42` and writes the
+final `reports/eval_v1.0.json` and `reports/eval_v1.0.md`, plus
+`reports/eval_v1.0_ranking.png` (Recall@20 and NDCG@20 per model) and
+`reports/eval_v1.0_auc.png` (completion-prediction AUC). Previous reports (`eval_v0.3`
+to `eval_v0.6`) are kept.
 
 v0.9 also records a performance check in `reports/perf_v0.9.md`.
 
@@ -277,6 +307,16 @@ What is in v0.9:
   170 ms. Details in `reports/perf_v0.9.md`.
 - README adds the Mermaid architecture diagram and the data-flow/privacy explanation.
 
+What is in v1.0:
+
+- Final evaluation report `reports/eval_v1.0.md` / `.json` with the full model comparison,
+  context ablation and hidden-taste check, plus `eval_v1.0_ranking.png` and
+  `eval_v1.0_auc.png`.
+- A "Design decisions" section in this README covering the two-stage design, time decay,
+  per-time-bucket skip statistics, the stateless backend and simulated data.
+- Release cleanup: the backend reports `model_version: v1.0`, and the pipeline, backend,
+  Python tests, Flutter tests and analysis were re-verified from a clean clone.
+
 ## Tests
 
 ```bash
@@ -294,9 +334,9 @@ ml/common.py        shared time-context and day-split helpers
 ml/preprocess.py    cleaning + feature extraction
 ml/simulator.py     synthetic users and listening histories
 ml/recommender.py   taste candidates, ranker, extra layers and cold-start scan fix (v0.9)
-ml/evaluate.py      time split, ranking metrics, baselines, ablation and layers (v0.6)
-backend/main.py     stateless FastAPI app and input validation (v0.9)
-mobile/             Flutter app (v0.9)
+ml/evaluate.py      time split, metrics, ablation and final report plots (v1.0)
+backend/main.py     stateless FastAPI app and input validation (v1.0)
+mobile/             Flutter app (v1.0)
 tests.py            pytest suite
 reports/            committed metrics and plots
 ```
@@ -313,6 +353,24 @@ git checkout -b restore-v0.1 v0.1   # continue working from it
 Never rewrite history or force-push.
 
 ## Version notes
+
+### v1.0 - Final report assets and release
+
+- `ml/evaluate.py` writes the final `reports/eval_v1.0.md` / `.json` plus
+  `reports/eval_v1.0_ranking.png` (Recall@20 and NDCG@20 per model) and
+  `reports/eval_v1.0_auc.png` (completion-prediction AUC). The metrics match v0.6
+  because the model code is unchanged: Full Recall@20 0.0080 / NDCG@20 0.0060, AUC
+  0.6959; Full + layers 0.0064 / 0.0053; popularity 0.0011 / 0.0006; taste-only
+  0.0038 / 0.0025; strict context ablation AUC 0.6586.
+- README adds the "Design decisions" section: why two stages, why time decay, why
+  per-time-bucket skip statistics, why a stateless backend and why simulated data.
+- Release cleanup: the backend reports `model_version: v1.0`; `pytest` 41 passed;
+  `flutter test` 27 passed and `flutter analyze` is clean.
+- Reproducibility check: on a fresh clone of `dev/v1.0` with only
+  `data/spotify_songs.csv` copied in, the README commands recreated preprocessing,
+  simulation, ranker training and the v1.0 evaluation reports (identical metrics),
+  and the test suite passed.
+- Tags `v0.1` to `v0.9` are on GitHub; `v1.0` is tagged and pushed after approval.
 
 ### v0.9 - Hardening, validation, performance check and documentation
 
