@@ -28,7 +28,7 @@ except ImportError:  # running as a plain script from another working directory
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
-MODEL_VERSION = "v0.6"
+MODEL_VERSION = "v1.0"
 MAX_EVENTS = 500
 MAX_LIMIT = 100
 MAX_ID_LENGTH = 128
