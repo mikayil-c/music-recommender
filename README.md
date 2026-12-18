@@ -368,8 +368,10 @@ Never rewrite history or force-push.
   `flutter test` 27 passed and `flutter analyze` is clean.
 - Reproducibility check: on a fresh clone of `dev/v1.0` with only
   `data/spotify_songs.csv` copied in, the README commands recreated preprocessing,
-  simulation, ranker training and the v1.0 evaluation reports (identical metrics),
-  and the test suite passed.
+  simulation, ranker training and the v1.0 evaluation reports (identical report and
+  artifacts; 41 Python tests passed), the backend served `/health` with
+  `model_version: v1.0`, and `flutter test` (27 passed) plus `flutter analyze` were
+  clean.
 - Tags `v0.1` to `v0.9` are on GitHub; `v1.0` is tagged and pushed after approval.
 
 ### v0.9 - Hardening, validation, performance check and documentation
