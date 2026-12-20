@@ -109,12 +109,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     setState(() => _openingTrackId = item.trackId);
     try {
       final track = await ref.read(apiClientProvider).getTrack(item.trackId);
-      await ref
-          .read(playerProvider.notifier)
-          .play(track, source: 'recommendation');
       if (!mounted) {
         return;
       }
+      unawaited(
+        ref.read(playerProvider.notifier).play(track, source: 'recommendation'),
+      );
       context.push('/now-playing');
     } on ApiException catch (error) {
       if (!mounted) {

@@ -4,6 +4,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:music_recommender/api.dart';
 import 'package:music_recommender/db.dart';
 import 'package:music_recommender/player.dart';
+import 'package:music_recommender/preview.dart';
+
+import 'fake_audio_backend.dart';
+import 'fake_preview_resolver.dart';
 
 const Track testTrack = Track(
   trackId: 'track-1',
@@ -22,24 +26,39 @@ class _PlayerHarness {
           const AppSettings(
             favoriteGenres: ['pop'],
             backendUrl: 'http://127.0.0.1:8000',
-            speedMultiplier: 1,
             userId: 'test-user',
           ),
         ),
         clockProvider.overrideWithValue(() => now),
+        audioBackendProvider.overrideWithValue(backend),
+        previewResolverProvider.overrideWithValue(resolver),
       ],
     );
   }
 
   final AppDatabase db;
+  final FakeAudioBackend backend = FakeAudioBackend();
+  final FakePreviewResolver resolver = FakePreviewResolver();
   late final ProviderContainer container;
   DateTime now = DateTime(2026, 12, 17, 10, 0, 0);
 
   PlayerController get player => container.read(playerProvider.notifier);
   PlayerState get state => container.read(playerProvider);
 
+  Future<List<ListenEvent>> waitForEvents(int count) async {
+    for (var attempt = 0; attempt < 400; attempt++) {
+      final events = await db.getListenEvents();
+      if (events.length >= count) {
+        return events;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    throw TestFailure('Timed out waiting for $count listening events');
+  }
+
   Future<void> dispose() async {
     container.dispose();
+    await backend.dispose();
     await db.close();
   }
 }
@@ -58,17 +77,20 @@ void main() {
   test('natural completion records a play event with full ratio', () async {
     await harness.player.play(testTrack, source: 'search');
     expect(harness.state.status, PlaybackStatus.playing);
+    expect(harness.state.durationMs, 30000);
+    expect(harness.backend.loadedUrls, ['https://example.test/preview.m4a']);
 
-    await harness.player.advance(const Duration(seconds: 100));
+    harness.backend.emitPosition(const Duration(milliseconds: 29000));
+    expect(harness.state.positionMs, 29000);
+    harness.backend.emitCompleted();
 
-    final events = await harness.db.getListenEvents();
-    expect(events, hasLength(1));
+    final events = await harness.waitForEvents(1);
     final event = events.single;
     expect(event.eventId, isNotEmpty);
     expect(event.userId, 'test-user');
     expect(event.trackId, 'track-1');
-    expect(event.listenedMs, 100000);
-    expect(event.durationMs, 100000);
+    expect(event.listenedMs, 30000);
+    expect(event.durationMs, 30000);
     expect(event.completionRatio, closeTo(1.0, 1e-9));
     expect(event.action, 'play');
     expect(event.source, 'search');
@@ -77,31 +99,60 @@ void main() {
     expect(DateTime.tryParse(event.startedAt), isNotNull);
     expect(harness.state.status, PlaybackStatus.completed);
     expect(harness.state.eventRecorded, isTrue);
+    expect(harness.state.progress, closeTo(1.0, 1e-9));
   });
 
-  test('skip records listened time and completion ratio', () async {
+  test('duration_ms uses preview duration and falls back to 30000', () async {
+    harness.backend.reportedDuration = null;
     await harness.player.play(testTrack);
-    await harness.player.advance(const Duration(milliseconds: 2500));
+    expect(harness.state.durationMs, 30000);
+
+    harness.backend.emitPosition(const Duration(milliseconds: 3000));
+    await harness.player.skip();
+
+    var event = (await harness.db.getListenEvents()).single;
+    expect(event.durationMs, 30000);
+    expect(event.listenedMs, 3000);
+    expect(event.completionRatio, closeTo(0.1, 1e-9));
+
+    harness.backend.reportedDuration = const Duration(milliseconds: 29500);
+    await harness.player.play(testTrack);
+    expect(harness.state.durationMs, 29500);
+    harness.backend.emitPosition(const Duration(milliseconds: 10000));
+    await harness.player.skip();
+
+    final events = await harness.db.getListenEvents();
+    expect(events, hasLength(2));
+    event = events.firstWhere((item) => item.listenedMs == 10000);
+    expect(event.durationMs, 29500);
+    expect(event.completionRatio, closeTo(10000 / 29500, 1e-9));
+  });
+
+  test('early skip records listened time and completion ratio', () async {
+    await harness.player.play(testTrack);
+    harness.backend.emitPosition(const Duration(milliseconds: 2500));
     await harness.player.skip();
 
     final event = (await harness.db.getListenEvents()).single;
     expect(event.action, 'skip');
     expect(event.listenedMs, 2500);
-    expect(event.durationMs, 100000);
-    expect(event.completionRatio, closeTo(0.025, 1e-9));
+    expect(event.durationMs, 30000);
+    expect(event.completionRatio, closeTo(2500 / 30000, 1e-9));
     expect(harness.state.status, PlaybackStatus.skipped);
-    expect(harness.state.progress, closeTo(0.025, 1e-9));
+    expect(harness.state.progress, closeTo(2500 / 30000, 1e-9));
   });
 
   test(
     'late skip still reports ratio above the completion threshold',
     () async {
       await harness.player.play(testTrack);
-      await harness.player.advance(const Duration(milliseconds: 90000));
+      harness.backend.emitPosition(const Duration(milliseconds: 27000));
       await harness.player.skip();
 
       final event = (await harness.db.getListenEvents()).single;
       expect(event.action, 'skip');
+      expect(event.listenedMs, 27000);
+      expect(event.durationMs, 30000);
       expect(event.completionRatio, closeTo(0.9, 1e-9));
     },
   );
@@ -110,16 +161,19 @@ void main() {
     'like adds to liked tracks and records a like event on completion',
     () async {
       await harness.player.play(testTrack);
-      await harness.player.advance(const Duration(seconds: 10));
+      harness.backend.emitPosition(const Duration(milliseconds: 10000));
       await harness.player.toggleLike();
 
       expect(harness.state.liked, isTrue);
       expect(harness.state.pendingAction, 'like');
       expect(await harness.db.isTrackLiked('track-1'), isTrue);
 
-      await harness.player.advance(const Duration(seconds: 90));
-      final event = (await harness.db.getListenEvents()).single;
+      harness.backend.emitCompleted();
+      final events = await harness.waitForEvents(1);
+      final event = events.single;
       expect(event.action, 'like');
+      expect(event.listenedMs, 30000);
+      expect(event.durationMs, 30000);
       expect(event.completionRatio, closeTo(1.0, 1e-9));
 
       final liked = await harness.db.select(harness.db.likedTracks).get();
@@ -139,6 +193,7 @@ void main() {
     expect(await harness.db.isTrackLiked('track-1'), isFalse);
     expect(harness.state.pendingAction, isNull);
 
+    harness.backend.emitPosition(const Duration(milliseconds: 2000));
     await harness.player.skip();
     final event = (await harness.db.getListenEvents()).single;
     expect(event.action, 'skip');
@@ -147,77 +202,134 @@ void main() {
   test('dislike removes liked track and records a dislike event', () async {
     await harness.player.play(testTrack);
     await harness.player.toggleLike();
-    await harness.player.advance(const Duration(milliseconds: 3000));
+    harness.backend.emitPosition(const Duration(milliseconds: 3000));
     await harness.player.dislike();
 
     expect(await harness.db.isTrackLiked('track-1'), isFalse);
     final event = (await harness.db.getListenEvents()).single;
     expect(event.action, 'dislike');
     expect(event.listenedMs, 3000);
-    expect(event.completionRatio, closeTo(0.03, 1e-9));
+    expect(event.durationMs, 30000);
+    expect(event.completionRatio, closeTo(0.1, 1e-9));
     expect(harness.state.status, PlaybackStatus.disliked);
+  });
+
+  test('pause pauses audio without writing an event', () async {
+    await harness.player.play(testTrack);
+    final startedAt = harness.state.startedAt;
+    harness.backend.emitPosition(const Duration(milliseconds: 5000));
+    await harness.player.pause();
+
+    expect(harness.state.status, PlaybackStatus.paused);
+    expect(harness.backend.pauseCount, 1);
+    expect(harness.state.startedAt, startedAt);
+    expect(await harness.db.getListenEvents(), isEmpty);
+
+    await harness.player.resume();
+    expect(harness.state.status, PlaybackStatus.playing);
+    expect(harness.state.startedAt, startedAt);
+    harness.backend.emitPosition(const Duration(milliseconds: 6000));
+    await harness.player.skip();
+
+    final event = (await harness.db.getListenEvents()).single;
+    expect(event.action, 'skip');
+    expect(event.listenedMs, 6000);
+    expect(event.completionRatio, closeTo(0.2, 1e-9));
   });
 
   test('replay records a second event and keeps the session', () async {
     await harness.player.play(testTrack);
-    await harness.player.advance(const Duration(seconds: 100));
+    harness.backend.emitCompleted();
+    await harness.waitForEvents(1);
+
     harness.now = harness.now.add(const Duration(seconds: 1));
     await harness.player.replay();
+    expect(harness.state.status, PlaybackStatus.playing);
     expect(harness.state.pendingAction, 'replay');
-    await harness.player.advance(const Duration(seconds: 100));
+    expect(harness.backend.loadCount, 2);
+    harness.backend.emitPosition(const Duration(milliseconds: 28000));
+    harness.backend.emitCompleted();
 
-    final events = await harness.db.getListenEvents();
+    final events = await harness.waitForEvents(2);
     expect(events, hasLength(2));
     final replay = events.firstWhere((event) => event.action == 'replay');
     final play = events.firstWhere((event) => event.action == 'play');
     expect(replay.trackId, 'track-1');
+    expect(replay.listenedMs, 30000);
     expect(replay.completionRatio, closeTo(1.0, 1e-9));
     expect(replay.sessionId, play.sessionId);
   });
 
-  test('app pause saves one partial-listen event', () async {
+  test('replay while playing finalizes the unfinished listen as skip', () async {
     await harness.player.play(testTrack);
-    await harness.player.advance(const Duration(seconds: 30));
+    harness.backend.emitPosition(const Duration(milliseconds: 4000));
+    harness.now = harness.now.add(const Duration(seconds: 1));
+    await harness.player.replay();
+
+    final events = await harness.db.getListenEvents();
+    expect(events, hasLength(1));
+    expect(events.single.action, 'skip');
+    expect(events.single.listenedMs, 4000);
+    expect(events.single.completionRatio, closeTo(4000 / 30000, 1e-9));
+    expect(harness.state.pendingAction, 'replay');
+    expect(harness.state.status, PlaybackStatus.playing);
+
+    harness.backend.emitCompleted();
+    final afterReplay = await harness.waitForEvents(2);
+    expect(afterReplay.first.action, 'replay');
+  });
+
+  test('app pause pauses audio and saves one partial-listen event', () async {
+    await harness.player.play(testTrack);
+    harness.backend.emitPosition(const Duration(milliseconds: 10000));
     await harness.player.savePartialOnPause();
 
     expect(harness.state.status, PlaybackStatus.interrupted);
     expect(harness.state.eventRecorded, isTrue);
+    expect(harness.backend.pauseCount, 1);
     final event = (await harness.db.getListenEvents()).single;
     expect(event.action, 'skip');
-    expect(event.listenedMs, 30000);
-    expect(event.completionRatio, closeTo(0.3, 1e-9));
+    expect(event.listenedMs, 10000);
+    expect(event.durationMs, 30000);
+    expect(event.completionRatio, closeTo(1 / 3, 1e-9));
 
     await harness.player.savePartialOnPause();
-    await harness.player.advance(const Duration(seconds: 10));
+    harness.backend.emitPosition(const Duration(milliseconds: 12000));
+    harness.backend.emitCompleted();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(await harness.db.getListenEvents(), hasLength(1));
+    expect(harness.state.positionMs, 10000);
   });
 
   test('app pause after like saves a like event', () async {
     await harness.player.play(testTrack);
     await harness.player.toggleLike();
-    await harness.player.advance(const Duration(seconds: 5));
+    harness.backend.emitPosition(const Duration(milliseconds: 5000));
     await harness.player.savePartialOnPause();
 
     final event = (await harness.db.getListenEvents()).single;
     expect(event.action, 'like');
     expect(event.listenedMs, 5000);
-    expect(event.completionRatio, closeTo(0.05, 1e-9));
+    expect(event.completionRatio, closeTo(5000 / 30000, 1e-9));
   });
 
-  test('speed multiplier scales simulated listening time', () async {
-    await harness.container
-        .read(settingsProvider.notifier)
-        .setSpeedMultiplier(10);
+  test('app pause while manually paused still saves one event', () async {
     await harness.player.play(testTrack);
-    await harness.player.advance(const Duration(seconds: 2));
+    harness.backend.emitPosition(const Duration(milliseconds: 5000));
+    await harness.player.pause();
+    expect(await harness.db.getListenEvents(), isEmpty);
 
-    expect(harness.state.positionMs, 20000);
-    expect(harness.state.progress, closeTo(0.2, 1e-9));
+    await harness.player.savePartialOnPause();
+    final events = await harness.db.getListenEvents();
+    expect(events, hasLength(1));
+    expect(events.single.action, 'skip');
+    expect(events.single.listenedMs, 5000);
+    expect(harness.state.status, PlaybackStatus.interrupted);
   });
 
   test('starting another track finalizes the unfinished playback', () async {
     await harness.player.play(testTrack);
-    await harness.player.advance(const Duration(seconds: 4));
+    harness.backend.emitPosition(const Duration(milliseconds: 4000));
     const secondTrack = Track(
       trackId: 'track-2',
       trackName: 'Second Song',
@@ -231,9 +343,55 @@ void main() {
     expect(events, hasLength(1));
     expect(events.single.trackId, 'track-1');
     expect(events.single.action, 'skip');
-    expect(events.single.completionRatio, closeTo(0.04, 1e-9));
+    expect(events.single.completionRatio, closeTo(4000 / 30000, 1e-9));
     expect(harness.state.track?.trackId, 'track-2');
     expect(harness.state.source, 'library');
+    expect(harness.state.status, PlaybackStatus.playing);
+  });
+
+  test('load failure shows an error and writes no event', () async {
+    harness.backend.failOnLoad = true;
+    await harness.player.play(testTrack);
+
+    expect(harness.state.status, PlaybackStatus.error);
+    expect(harness.state.errorMessage, 'Could not play preview');
+    expect(harness.state.startedAt, isNull);
+    expect(harness.state.eventRecorded, isFalse);
+    await harness.player.skip();
+    await harness.player.savePartialOnPause();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(await harness.db.getListenEvents(), isEmpty);
+  });
+
+  test('unavailable track shows preview error and writes no event', () async {
+    harness.resolver.failure = const PreviewNotFound();
+    await harness.player.play(testTrack);
+
+    expect(harness.state.status, PlaybackStatus.error);
+    expect(
+      harness.state.errorMessage,
+      'Preview not available for this track',
+    );
+    expect(harness.backend.loadCount, 0);
+    expect(harness.state.eventRecorded, isFalse);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(await harness.db.getListenEvents(), isEmpty);
+  });
+
+  test('network error shows a short error and writes no event', () async {
+    harness.resolver.failure = const PreviewServiceError(
+      'Cannot reach the preview service',
+    );
+    await harness.player.play(testTrack);
+
+    expect(harness.state.status, PlaybackStatus.error);
+    expect(
+      harness.state.errorMessage,
+      'Cannot reach the preview service',
+    );
+    expect(harness.backend.loadCount, 0);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(await harness.db.getListenEvents(), isEmpty);
   });
 
   test('events within 30 minutes share a session, later ones do not', () async {
@@ -261,6 +419,21 @@ void main() {
     );
     expect(same, 'session-a');
     expect(next, isNot('session-a'));
+  });
+
+  test('started_at is the playing moment, not the tap time', () async {
+    final tapTime = DateTime(2026, 12, 17, 10, 0, 0);
+    harness.now = tapTime;
+    final playFuture = harness.player.play(testTrack);
+    harness.now = tapTime.add(const Duration(seconds: 2));
+    await playFuture;
+    harness.backend.emitPosition(const Duration(milliseconds: 1000));
+    await harness.player.skip();
+
+    final event = (await harness.db.getListenEvents()).single;
+    final recorded = DateTime.parse(event.startedAt);
+    expect(recorded.isAtSameMomentAs(tapTime), isFalse);
+    expect(recorded.isAtSameMomentAs(harness.state.startedAt!), isTrue);
   });
 
   test('localIso8601 formats a parseable timestamp with offset', () {

@@ -6,6 +6,10 @@ import 'package:music_recommender/api.dart';
 import 'package:music_recommender/db.dart';
 import 'package:music_recommender/main.dart';
 import 'package:music_recommender/player.dart';
+import 'package:music_recommender/preview.dart';
+
+import 'fake_audio_backend.dart';
+import 'fake_preview_resolver.dart';
 
 const Track sampleTrack = Track(
   trackId: 'track-1',
@@ -60,7 +64,6 @@ class _FakeApiClient extends ApiClient {
 const AppSettings onboardedSettings = AppSettings(
   favoriteGenres: ['pop'],
   backendUrl: 'http://fake',
-  speedMultiplier: 1,
   userId: 'user-1',
 );
 
@@ -69,12 +72,18 @@ Future<ProviderContainer> pumpMusicApp(
   required AppDatabase db,
   required AppSettings settings,
   List<Track> catalog = const [],
+  FakeAudioBackend? backend,
+  FakePreviewResolver? resolver,
 }) async {
   final container = ProviderContainer(
     overrides: [
       databaseProvider.overrideWithValue(db),
       initialSettingsProvider.overrideWithValue(settings),
       apiClientProvider.overrideWithValue(_FakeApiClient(catalog)),
+      audioBackendProvider.overrideWithValue(backend ?? FakeAudioBackend()),
+      previewResolverProvider.overrideWithValue(
+        resolver ?? FakePreviewResolver(),
+      ),
     ],
   );
   await tester.pumpWidget(
@@ -90,10 +99,9 @@ void main() {
     final container = await pumpMusicApp(
       tester,
       db: db,
-      settings: AppSettings(
-        favoriteGenres: const [],
+      settings: const AppSettings(
+        favoriteGenres: [],
         backendUrl: 'http://fake',
-        speedMultiplier: 1,
         userId: 'user-1',
       ),
     );
@@ -119,15 +127,19 @@ void main() {
     await db.close();
   });
 
-  testWidgets('search calls the backend and starts simulated playback', (
+  testWidgets('search calls the backend and starts real preview playback', (
     tester,
   ) async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final backend = FakeAudioBackend();
+    final resolver = FakePreviewResolver();
     final container = await pumpMusicApp(
       tester,
       db: db,
       settings: onboardedSettings,
       catalog: [sampleTrack],
+      backend: backend,
+      resolver: resolver,
     );
 
     await tester.tap(find.text('Search'));
@@ -139,12 +151,24 @@ void main() {
 
     await tester.tap(find.text('Test Song'));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
     expect(find.text('Now Playing'), findsOneWidget);
     expect(find.text('Test Song'), findsWidgets);
+    expect(find.text('30-second preview'), findsOneWidget);
+    expect(container.read(playerProvider).status, PlaybackStatus.playing);
+    expect(container.read(playerProvider).durationMs, 30000);
+    expect(resolver.requestedTrackIds, ['track-1']);
+    expect(backend.loadedUrls, ['https://example.test/preview.m4a']);
 
-    await tester.pump(const Duration(seconds: 1));
-    expect(container.read(playerProvider).positionMs, greaterThan(0));
+    backend.emitPosition(const Duration(milliseconds: 3000));
+    await tester.pump();
+    expect(container.read(playerProvider).positionMs, 3000);
+    expect(find.text('0:03'), findsOneWidget);
+
+    final progress = tester.widget<LinearProgressIndicator>(
+      find.byType(LinearProgressIndicator),
+    );
+    expect(progress.value, closeTo(0.1, 1e-9));
 
     await tester.tap(find.text('Skip'));
     await tester.pump();
@@ -154,22 +178,27 @@ void main() {
     expect(events, hasLength(1));
     expect(events.single.trackId, 'track-1');
     expect(events.single.action, 'skip');
+    expect(events.single.listenedMs, 3000);
+    expect(events.single.durationMs, 30000);
     expect(events.single.source, 'search');
 
     await tester.pumpWidget(const SizedBox());
     container.dispose();
+    await backend.dispose();
     await db.close();
   });
 
-  testWidgets('liked and skipped tracks persist in history after restart', (
+  testWidgets('now playing pause button pauses audio without an event', (
     tester,
   ) async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final backend = FakeAudioBackend();
     final container = await pumpMusicApp(
       tester,
       db: db,
       settings: onboardedSettings,
       catalog: [sampleTrack],
+      backend: backend,
     );
 
     await tester.tap(find.text('Search'));
@@ -179,10 +208,91 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Test Song'));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pumpAndSettle();
+
+    backend.emitPosition(const Duration(milliseconds: 5000));
+    await tester.pump();
+    await tester.tap(find.text('Pause'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    expect(container.read(playerProvider).status, PlaybackStatus.paused);
+    expect(backend.pauseCount, 1);
+    expect(await db.getListenEvents(), isEmpty);
+    expect(find.text('Play'), findsOneWidget);
+
+    await tester.tap(find.text('Play'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(container.read(playerProvider).status, PlaybackStatus.playing);
+
+    await tester.pumpWidget(const SizedBox());
+    container.dispose();
+    await backend.dispose();
+    await db.close();
+  });
+
+  testWidgets('unmatched preview shows error and writes no event', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final backend = FakeAudioBackend();
+    final resolver = FakePreviewResolver()..failure = const PreviewNotFound();
+    final container = await pumpMusicApp(
+      tester,
+      db: db,
+      settings: onboardedSettings,
+      catalog: [sampleTrack],
+      backend: backend,
+      resolver: resolver,
+    );
+
+    await tester.tap(find.text('Search'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'test');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Test Song'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    expect(find.text('Now Playing'), findsOneWidget);
+    expect(find.text('Preview not available for this track'), findsOneWidget);
+    expect(container.read(playerProvider).status, PlaybackStatus.error);
+    expect(await db.getListenEvents(), isEmpty);
+    expect(backend.loadCount, 0);
+
+    await tester.pumpWidget(const SizedBox());
+    container.dispose();
+    await backend.dispose();
+    await db.close();
+  });
+
+  testWidgets('liked and skipped tracks persist in history after restart', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final backend = FakeAudioBackend();
+    final container = await pumpMusicApp(
+      tester,
+      db: db,
+      settings: onboardedSettings,
+      catalog: [sampleTrack],
+      backend: backend,
+    );
+
+    await tester.tap(find.text('Search'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'test');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Test Song'));
+    await tester.pump();
+    await tester.pumpAndSettle();
     expect(find.text('Now Playing'), findsOneWidget);
 
-    await tester.pump(const Duration(seconds: 4));
+    backend.emitPosition(const Duration(milliseconds: 12000));
+    await tester.pump();
     await tester.tap(find.text('Like'));
     await tester.pump();
     expect(container.read(playerProvider).liked, isTrue);
@@ -194,6 +304,8 @@ void main() {
     final events = await db.getListenEvents();
     expect(events, hasLength(1));
     expect(events.single.action, 'like');
+    expect(events.single.listenedMs, 12000);
+    expect(events.single.durationMs, 30000);
     expect(events.single.completionRatio, closeTo(0.4, 0.02));
     final liked = await db.select(db.likedTracks).get();
     expect(liked, hasLength(1));
@@ -201,12 +313,15 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
     container.dispose();
+    await backend.dispose();
 
+    final restartedBackend = FakeAudioBackend();
     final restarted = await pumpMusicApp(
       tester,
       db: db,
       settings: onboardedSettings,
       catalog: [sampleTrack],
+      backend: restartedBackend,
     );
 
     await tester.tap(find.text('Library'));
@@ -221,24 +336,29 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
     restarted.dispose();
+    await restartedBackend.dispose();
     await tester.pump(const Duration(milliseconds: 1));
     await db.close();
   });
 
   testWidgets('app pause saves a partial-listen event', (tester) async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final backend = FakeAudioBackend();
     final container = await pumpMusicApp(
       tester,
       db: db,
       settings: onboardedSettings,
       catalog: [sampleTrack],
+      backend: backend,
     );
 
     await container
         .read(playerProvider.notifier)
         .play(sampleTrack, source: 'library');
     await tester.pump();
-    await tester.pump(const Duration(seconds: 3));
+    expect(container.read(playerProvider).status, PlaybackStatus.playing);
+    backend.emitPosition(const Duration(seconds: 3));
+    await tester.pump();
 
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await tester.pump();
@@ -248,14 +368,19 @@ void main() {
     expect(events, hasLength(1));
     expect(events.single.action, 'skip');
     expect(events.single.source, 'library');
-    expect(events.single.completionRatio, closeTo(0.3, 0.02));
+    expect(events.single.listenedMs, 3000);
+    expect(events.single.durationMs, 30000);
+    expect(events.single.completionRatio, closeTo(0.1, 0.01));
     expect(container.read(playerProvider).status, PlaybackStatus.interrupted);
 
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(await db.getListenEvents(), hasLength(1));
     await tester.pumpWidget(const SizedBox());
     container.dispose();
+    await backend.dispose();
     await db.close();
   });
 
@@ -263,11 +388,13 @@ void main() {
     tester,
   ) async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final backend = FakeAudioBackend();
     final container = await pumpMusicApp(
       tester,
       db: db,
       settings: onboardedSettings,
       catalog: [sampleTrack],
+      backend: backend,
     );
 
     await tester.tap(find.text('Settings'));
@@ -293,6 +420,7 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
     container.dispose();
+    await backend.dispose();
     await db.close();
   });
 }

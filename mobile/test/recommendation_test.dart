@@ -11,13 +11,16 @@ import 'package:music_recommender/api.dart';
 import 'package:music_recommender/db.dart';
 import 'package:music_recommender/main.dart';
 import 'package:music_recommender/player.dart';
+import 'package:music_recommender/preview.dart';
 import 'package:music_recommender/screens/home_screen.dart';
 import 'package:music_recommender/screens/settings_screen.dart';
+
+import 'fake_audio_backend.dart';
+import 'fake_preview_resolver.dart';
 
 const AppSettings testSettings = AppSettings(
   favoriteGenres: ['pop'],
   backendUrl: 'http://fake',
-  speedMultiplier: 1,
   userId: 'user-1',
 );
 
@@ -117,6 +120,8 @@ Future<ProviderContainer> pumpApp(
       databaseProvider.overrideWithValue(db),
       initialSettingsProvider.overrideWithValue(settings),
       apiClientProvider.overrideWithValue(api),
+      audioBackendProvider.overrideWithValue(FakeAudioBackend()),
+      previewResolverProvider.overrideWithValue(FakePreviewResolver()),
       if (clock != null) clockProvider.overrideWithValue(clock),
       ...overrides,
     ],

@@ -58,21 +58,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     setState(() => _query = value.trim());
   }
 
-  Future<void> _openTrack(Track track) async {
-    try {
-      await ref.read(playerProvider.notifier).play(track, source: 'search');
-      if (!mounted) {
-        return;
-      }
-      context.push('/now-playing');
-    } catch (_) {
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Could not start playback')));
-    }
+  void _openTrack(Track track) {
+    unawaited(ref.read(playerProvider.notifier).play(track, source: 'search'));
+    context.push('/now-playing');
   }
 
   @override
