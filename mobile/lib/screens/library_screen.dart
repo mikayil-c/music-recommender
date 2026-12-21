@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import '../api.dart';
 import '../db.dart';
 import '../player.dart';
+import '../theme.dart';
 
 /// Library screen with liked tracks and listening history.
 class LibraryScreen extends ConsumerStatefulWidget {
@@ -37,16 +38,31 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return DefaultTabController(
       length: 2,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Library'),
-          bottom: const TabBar(
-            tabs: [
-              Tab(text: 'Liked', icon: Icon(Icons.favorite)),
-              Tab(text: 'History', icon: Icon(Icons.history)),
-            ],
+          bottom: PreferredSize(
+            preferredSize: const Size.fromHeight(56),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 10),
+              child: Container(
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surfaceContainer,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: theme.colorScheme.outlineVariant),
+                ),
+                child: TabBar(
+                  tabs: const [
+                    Tab(height: 38, text: 'Liked'),
+                    Tab(height: 38, text: 'History'),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
         body: TabBarView(
@@ -66,19 +82,33 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       ),
       data: (tracks) {
         if (tracks.isEmpty) {
-          return const Center(child: Text('No liked tracks yet.'));
+          return const _LibraryEmpty(
+            icon: Icons.favorite_border,
+            message: 'No liked tracks yet.',
+          );
         }
-        return ListView.separated(
+        return ListView.builder(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
           itemCount: tracks.length,
-          separatorBuilder: (context, index) => const Divider(height: 1),
           itemBuilder: (context, index) {
             final track = tracks[index];
-            return ListTile(
-              leading: const Icon(Icons.favorite),
-              title: Text(track.trackName),
-              subtitle: Text(
-                '${track.trackArtist} • ${track.playlistGenre} • '
-                '${formatMilliseconds(track.durationMs)}',
+            return _LibraryTrackCard(
+              title: track.trackName,
+              subtitle:
+                  '${track.trackArtist} • ${track.playlistGenre} • '
+                  '${formatMilliseconds(track.durationMs)}',
+              leading: Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  gradient: AppPalette.brandGradient,
+                  borderRadius: BorderRadius.circular(13),
+                ),
+                child: const Icon(
+                  Icons.favorite,
+                  color: Colors.white,
+                  size: 20,
+                ),
               ),
               onTap: () => _playTrack(
                 track.trackId,
@@ -104,14 +134,56 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       ),
       data: (events) {
         if (events.isEmpty) {
-          return const Center(child: Text('No listening history yet.'));
+          return const _LibraryEmpty(
+            icon: Icons.history,
+            message: 'No listening history yet.',
+          );
         }
-        return ListView.separated(
+        return ListView.builder(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
           itemCount: events.length,
-          separatorBuilder: (context, index) => const Divider(height: 1),
-          itemBuilder: (context, index) => _HistoryTile(event: events[index]),
+          itemBuilder: (context, index) =>
+              _HistoryTile(event: events[index]),
         );
       },
+    );
+  }
+}
+
+class _LibraryEmpty extends StatelessWidget {
+  const _LibraryEmpty({required this.icon, required this.message});
+
+  final IconData icon;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 76,
+              height: 76,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: theme.colorScheme.surfaceContainerHigh,
+                border: Border.all(color: theme.colorScheme.outlineVariant),
+              ),
+              child: Icon(icon, size: 34, color: theme.colorScheme.primary),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyLarge,
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -124,18 +196,99 @@ class _LibraryError extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.error_outline, size: 48),
-            const SizedBox(height: 12),
+            Container(
+              width: 72,
+              height: 72,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: theme.colorScheme.errorContainer,
+              ),
+              child: Icon(
+                Icons.error_outline,
+                size: 34,
+                color: theme.colorScheme.onErrorContainer,
+              ),
+            ),
+            const SizedBox(height: 16),
             Text(message, textAlign: TextAlign.center),
-            const SizedBox(height: 12),
-            OutlinedButton(onPressed: onRetry, child: const Text('Retry')),
+            const SizedBox(height: 16),
+            OutlinedButton.icon(
+              onPressed: onRetry,
+              icon: const Icon(Icons.refresh),
+              label: const Text('Retry'),
+            ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Rounded card listing a single liked track.
+class _LibraryTrackCard extends StatelessWidget {
+  const _LibraryTrackCard({
+    required this.title,
+    required this.subtitle,
+    required this.leading,
+    required this.onTap,
+  });
+
+  final String title;
+  final String subtitle;
+  final Widget leading;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            children: [
+              leading,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontSize: 16,
+                        color: theme.colorScheme.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Icon(
+                Icons.play_circle_outline_rounded,
+                color: theme.colorScheme.primary,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -182,21 +335,61 @@ class _HistoryTile extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final theme = Theme.of(context);
     final lookup = ref.watch(trackLookupProvider(event.trackId));
     final track = lookup.asData?.value;
     final title = track?.trackName ?? event.trackId;
     final artistPrefix = track == null ? '' : '${track.trackArtist} • ';
     final percent = (event.completionRatio * 100).round();
-    return ListTile(
-      leading: Icon(_actionIcon(event.action)),
-      title: Text(title),
-      subtitle: Text(
-        '$artistPrefix${_actionLabel(event.action)} • $percent% listened\n'
-        '${formatMilliseconds(event.listenedMs)} / '
-        '${formatMilliseconds(event.durationMs)} • '
-        '${_formatTimestamp(event.startedAt)}',
+    return Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 42,
+              height: 42,
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHigh,
+                borderRadius: BorderRadius.circular(13),
+              ),
+              child: Icon(
+                _actionIcon(event.action),
+                size: 20,
+                color: theme.colorScheme.primary,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontSize: 15,
+                      color: theme.colorScheme.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '$artistPrefix${_actionLabel(event.action)} • '
+                    '$percent% listened\n'
+                    '${formatMilliseconds(event.listenedMs)} / '
+                    '${formatMilliseconds(event.durationMs)} • '
+                    '${_formatTimestamp(event.startedAt)}',
+                    style: theme.textTheme.bodySmall?.copyWith(height: 1.35),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
-      isThreeLine: true,
     );
   }
 }
