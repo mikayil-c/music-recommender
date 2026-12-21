@@ -39,6 +39,63 @@ class RecommendationsView {
   final String? modelVersion;
 }
 
+/// Maximum seed accepted by the backend (`2**32 - 1`).
+const int maxRecommendSeed = 4294967295;
+
+/// Number of tracks requested for the general recommendations carousel.
+const int generalRecommendationLimit = 10;
+
+/// Largest seed the backend accepts; keep in sync with `MAX_SEED`.
+int _maskSeed(int value) => value & maxRecommendSeed;
+
+/// Build a backend seed from the refresh counter, event history and mode.
+///
+/// Every pull-to-refresh increments [refreshCount] (so the seed rotates), and
+/// any new listen event changes the event fingerprint (so refreshed lists
+/// reflect the latest selection too). The result always fits `MAX_SEED`.
+int computeRecommendSeed({
+  required int refreshCount,
+  required List<ListenEvent> events,
+  required String mode,
+}) {
+  var hash = 0x811c9dc5;
+  void mix(int value) {
+    hash = _maskSeed(hash ^ (value & 0xffffffff));
+    hash = _maskSeed(hash * 0x01000193);
+  }
+
+  mix(refreshCount + 1);
+  mix(mode == 'general' ? 0x9e3779b9 : 0x85ebca6b);
+  mix(events.length);
+  for (final event in events) {
+    for (final code in event.eventId.codeUnits) {
+      mix(code);
+    }
+    for (final code in event.trackId.codeUnits) {
+      mix(code);
+    }
+    for (final code in event.action.codeUnits) {
+      mix(code);
+    }
+  }
+  return hash == 0 ? 1 : hash;
+}
+
+/// Refresh counter bumped by pull-to-refresh to rotate recommendation seeds.
+final recommendationRefreshProvider =
+    NotifierProvider<RecommendationRefreshController, int>(
+      RecommendationRefreshController.new,
+    );
+
+/// Holds how many times the Home list has been refreshed this session.
+class RecommendationRefreshController extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  /// Advance the counter so the next requests pick a new seed.
+  void bump() => state = state + 1;
+}
+
 /// Fetch recommendations from `/recommend` and cache them locally.
 ///
 /// When the backend is unreachable, the last cached list is returned with
@@ -47,6 +104,7 @@ final recommendationsProvider = FutureProvider<RecommendationsView>((ref) async 
   final settings = ref.watch(settingsProvider);
   final db = ref.watch(databaseProvider);
   final api = ref.watch(apiClientProvider);
+  final refreshCount = ref.watch(recommendationRefreshProvider);
   final now = ref.read(clockProvider)();
   final events = await db.getRecentListenEvents(limit: 500);
   final sessionId = await db.currentSessionId(now);
@@ -57,6 +115,12 @@ final recommendationsProvider = FutureProvider<RecommendationsView>((ref) async 
       events: events,
       favoriteGenres: settings.favoriteGenres,
       limit: 20,
+      seed: computeRecommendSeed(
+        refreshCount: refreshCount,
+        events: events,
+        mode: 'context',
+      ),
+      mode: 'context',
     );
     final fetchedAt = localIso8601(now);
     await db.replaceCachedRecommendations(
@@ -81,6 +145,49 @@ final recommendationsProvider = FutureProvider<RecommendationsView>((ref) async 
   }
 });
 
+/// Fetch general (time-independent) recommendations with a rotating seed.
+///
+/// The general list is not cached; when offline it resolves to an empty view
+/// so the offline banner stays attached to the cached context list.
+final generalRecommendationsProvider =
+    FutureProvider<RecommendationsView>((ref) async {
+  final settings = ref.watch(settingsProvider);
+  final db = ref.watch(databaseProvider);
+  final api = ref.watch(apiClientProvider);
+  final refreshCount = ref.watch(recommendationRefreshProvider);
+  final now = ref.read(clockProvider)();
+  final events = await db.getRecentListenEvents(limit: 500);
+  final sessionId = await db.currentSessionId(now);
+  try {
+    final response = await api.recommend(
+      now: now,
+      sessionId: sessionId,
+      events: events,
+      favoriteGenres: settings.favoriteGenres,
+      limit: generalRecommendationLimit,
+      seed: computeRecommendSeed(
+        refreshCount: refreshCount,
+        events: events,
+        mode: 'general',
+      ),
+      mode: 'general',
+    );
+    return RecommendationsView(
+      recommendations: response.recommendations,
+      offline: false,
+      fetchedAt: localIso8601(now),
+      modelVersion: response.modelVersion,
+    );
+  } on ApiException {
+    return const RecommendationsView(
+      recommendations: [],
+      offline: true,
+      fetchedAt: null,
+      modelVersion: null,
+    );
+  }
+});
+
 /// Home screen showing context-aware recommendations for the current time.
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
@@ -93,11 +200,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   String? _openingTrackId;
 
   Future<void> _refresh() async {
-    ref.invalidate(recommendationsProvider);
+    ref.read(recommendationRefreshProvider.notifier).bump();
+    final contextFuture = ref.read(recommendationsProvider.future);
+    final generalFuture = ref.read(generalRecommendationsProvider.future);
     try {
-      await ref.read(recommendationsProvider.future);
+      await contextFuture;
     } catch (_) {
       // The provider error state is rendered by the screen.
+    }
+    try {
+      await generalFuture;
+    } catch (_) {
+      // The general section simply stays hidden when unavailable.
     }
   }
 
@@ -140,6 +254,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Widget build(BuildContext context) {
     final bucket = timeBucketLabel(ref.watch(clockProvider)());
     final recommendations = ref.watch(recommendationsProvider);
+    final generalRecommendations = ref.watch(generalRecommendationsProvider);
     final hasActiveTrack = ref.watch(
       playerProvider.select((state) => state.track != null),
     );
@@ -177,7 +292,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               ),
             ),
           ),
-          data: (view) => _buildContent(context, view, bucket),
+          data: (view) => _buildContent(
+            context,
+            view,
+            bucket,
+            generalRecommendations.asData?.value.recommendations ?? const [],
+          ),
         ),
       ),
     );
@@ -199,9 +319,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     BuildContext context,
     RecommendationsView view,
     String bucket,
+    List<Recommendation> general,
   ) {
     final theme = Theme.of(context);
     final count = view.recommendations.length;
+    final seenTrackIds = view.recommendations
+        .map((item) => item.trackId)
+        .toSet();
+    final generalPicks = general
+        .where((item) => !seenTrackIds.contains(item.trackId))
+        .toList();
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(20, 4, 20, 32),
@@ -258,6 +385,52 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               ),
             ),
           ),
+        if (generalPicks.isNotEmpty) ...[
+          const SizedBox(height: 24),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'General picks',
+                      style: theme.textTheme.titleLarge,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Taste picks not tied to the time of day.',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Shuffle general picks',
+                icon: const Icon(Icons.shuffle),
+                onPressed: () => unawaited(_refresh()),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 188,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: generalPicks.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 12),
+              itemBuilder: (context, index) {
+                final item = generalPicks[index];
+                return _GeneralRecommendationCard(
+                  item: item,
+                  index: index,
+                  loading: _openingTrackId == item.trackId,
+                  onTap: () => unawaited(_openRecommendation(item)),
+                );
+              },
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -651,6 +824,93 @@ class _RecommendationCard extends StatelessWidget {
                   ],
                 ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _GeneralRecommendationCard extends StatelessWidget {
+  const _GeneralRecommendationCard({
+    required this.item,
+    required this.index,
+    required this.loading,
+    required this.onTap,
+  });
+
+  final Recommendation item;
+  final int index;
+  final bool loading;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final gradient =
+        AppPalette.artGradients[index % AppPalette.artGradients.length];
+    return SizedBox(
+      width: 148,
+      child: Card(
+        margin: EdgeInsets.zero,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: loading ? null : onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: double.infinity,
+                  height: 104,
+                  decoration: BoxDecoration(
+                    gradient: gradient,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Center(
+                    child: loading
+                        ? const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(
+                            Icons.music_note,
+                            color: Colors.white,
+                            size: 30,
+                          ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  item.trackName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleSmall,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  item.trackArtist,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall,
+                ),
+                const Spacer(),
+                Text(
+                  '${item.playlistGenre} • ${item.score.toStringAsFixed(2)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.colorScheme.primary,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

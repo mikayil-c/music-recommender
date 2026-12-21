@@ -88,6 +88,7 @@ class RecommendRequest(BaseModel):
         Annotated[str, Field(min_length=1, max_length=MAX_GENRE_LENGTH)]
     ] = Field(default_factory=list, max_length=MAX_GENRES)
     seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
+    mode: Literal["context", "general"] = "context"
 
 
 class TrackOut(BaseModel):
@@ -339,6 +340,7 @@ def create_app(state: CatalogState | None = None) -> FastAPI:
             session_id=payload.session_id,
             favorite_genres=payload.favorite_genres or None,
             seed=payload.seed,
+            mode=payload.mode,
         )
         recommendations = []
         for item in items:

@@ -1076,6 +1076,88 @@ def test_skip_streak_changes_end_to_end_recommendation_list() -> None:
     ]
 
 
+def test_variation_rotates_seeded_recommendations() -> None:
+    state = make_backend_state()
+    events = pd.DataFrame(make_api_history(), columns=backend.EVENT_COLUMNS)
+    now = pd.Timestamp(API_NOW)
+
+    def run(seed: int, mode: str = "context") -> list[dict]:
+        return rec.recommend(
+            events,
+            state.tracks,
+            state.vectors,
+            state.track_index,
+            state.artifact,
+            now,
+            limit=20,
+            session_id="cur",
+            seed=seed,
+            mode=mode,
+        )
+
+    first = run(7)
+    second = run(8)
+    assert len(first) == len(second) == 20
+    assert [item["track_id"] for item in first] != [
+        item["track_id"] for item in second
+    ]
+    assert sum(item["explore"] for item in first) == 3
+    assert sum(item["explore"] for item in second) == 3
+    assert run(7) == first
+
+
+def test_general_mode_ranks_without_context() -> None:
+    state = make_backend_state()
+    events = pd.DataFrame(make_api_history(), columns=backend.EVENT_COLUMNS)
+    now = pd.Timestamp(API_NOW)
+
+    general = rec.recommend(
+        events,
+        state.tracks,
+        state.vectors,
+        state.track_index,
+        state.artifact,
+        now,
+        limit=15,
+        session_id="cur",
+        seed=5,
+        mode="general",
+    )
+    repeated = rec.recommend(
+        events,
+        state.tracks,
+        state.vectors,
+        state.track_index,
+        state.artifact,
+        now,
+        limit=15,
+        session_id="cur",
+        seed=5,
+        mode="general",
+    )
+    assert len(general) == 15
+    assert len({item["track_id"] for item in general}) == 15
+    assert sum(item["explore"] for item in general) == 2
+    assert general == repeated
+
+
+def test_backend_general_mode_and_mode_validation() -> None:
+    app = backend.create_app(make_backend_state())
+    with TestClient(app) as client:
+        general = client.post(
+            "/recommend", json=make_recommend_payload(mode="general")
+        )
+        assert general.status_code == 200
+        items = general.json()["recommendations"]
+        assert len(items) == 20
+        assert sum(item["explore"] for item in items) == 3
+
+        invalid = client.post(
+            "/recommend", json=make_recommend_payload(mode="other")
+        )
+        assert invalid.status_code == 422
+
+
 def test_backend_endpoints_work() -> None:
     state = make_backend_state()
     app = backend.create_app(state)
