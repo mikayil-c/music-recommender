@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../db.dart';
+import '../theme.dart';
 
 /// First-launch screen where the user picks favorite genres.
 class OnboardingScreen extends ConsumerStatefulWidget {
@@ -57,60 +58,97 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(height: 24),
-              Text('Music Recommender', style: theme.textTheme.headlineMedium),
-              const SizedBox(height: 8),
-              Text(
-                'Pick the genres you love. They are stored only on this device and seed your first recommendations.',
-                style: theme.textTheme.bodyLarge,
-              ),
-              const SizedBox(height: 24),
-              Text('Favorite genres', style: theme.textTheme.titleMedium),
-              const SizedBox(height: 12),
-              Expanded(
-                child: SingleChildScrollView(
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: kGenreOptions.map((genre) {
-                      final selected = _selected.contains(genre);
-                      return FilterChip(
-                        label: Text(_genreLabel(genre)),
-                        selected: selected,
-                        onSelected: (value) {
-                          setState(() {
-                            if (value) {
-                              _selected.add(genre);
-                            } else {
-                              _selected.remove(genre);
-                            }
-                          });
-                        },
-                      );
-                    }).toList(),
+      body: Container(
+        decoration: const BoxDecoration(gradient: AppPalette.screenGlow),
+        child: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 20),
+                Container(
+                  width: 64,
+                  height: 64,
+                  decoration: BoxDecoration(
+                    gradient: AppPalette.brandGradient,
+                    borderRadius: BorderRadius.circular(20),
+                    boxShadow: [
+                      BoxShadow(
+                        color: AppPalette.primary.withValues(alpha: 0.4),
+                        blurRadius: 24,
+                        offset: const Offset(0, 10),
+                      ),
+                    ],
+                  ),
+                  child: const Icon(
+                    Icons.graphic_eq_rounded,
+                    color: Colors.white,
+                    size: 32,
                   ),
                 ),
-              ),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton(
-                  onPressed: _selected.isEmpty || _saving ? null : _continue,
-                  child: _saving
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Text('Continue'),
+                const SizedBox(height: 24),
+                Text(
+                  'Music Recommender',
+                  style: theme.textTheme.headlineMedium,
                 ),
-              ),
-            ],
+                const SizedBox(height: 8),
+                Text(
+                  'Pick the genres you love. They are stored only on this '
+                  'device and seed your first recommendations.',
+                  style: theme.textTheme.bodyLarge?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                    height: 1.4,
+                  ),
+                ),
+                const SizedBox(height: 28),
+                Text('Favorite genres', style: theme.textTheme.titleMedium),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: SingleChildScrollView(
+                    child: Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: kGenreOptions.map((genre) {
+                        final selected = _selected.contains(genre);
+                        return FilterChip(
+                          label: Text(_genreLabel(genre)),
+                          selected: selected,
+                          onSelected: (value) {
+                            setState(() {
+                              if (value) {
+                                _selected.add(genre);
+                              } else {
+                                _selected.remove(genre);
+                              }
+                            });
+                          },
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size.fromHeight(54),
+                      backgroundColor: AppPalette.primary,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: _selected.isEmpty || _saving ? null : _continue,
+                    child: _saving
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text('Continue'),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

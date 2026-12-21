@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../player.dart';
+import '../theme.dart';
 
 /// Now Playing screen with real 30-second preview playback controls.
 class NowPlayingScreen extends ConsumerWidget {
@@ -50,19 +51,18 @@ class NowPlayingScreen extends ConsumerWidget {
     }
   }
 
-  Widget _artwork(BuildContext context, PlayerState state) {
-    final theme = Theme.of(context);
+  Widget _artwork(BuildContext context, PlayerState state, double size) {
     final placeholder = Container(
-      width: 160,
-      height: 160,
+      width: size,
+      height: size,
       decoration: BoxDecoration(
-        color: theme.colorScheme.secondaryContainer,
-        borderRadius: BorderRadius.circular(12),
+        gradient: AppPalette.brandGradient,
+        borderRadius: BorderRadius.circular(28),
       ),
       child: Icon(
-        Icons.album,
-        size: 96,
-        color: theme.colorScheme.onSecondaryContainer,
+        Icons.album_rounded,
+        size: size * 0.52,
+        color: Colors.white.withValues(alpha: 0.92),
       ),
     );
     final artworkUrl = state.preview?.artworkUrl100;
@@ -70,11 +70,11 @@ class NowPlayingScreen extends ConsumerWidget {
       return placeholder;
     }
     return ClipRRect(
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(28),
       child: Image.network(
         artworkUrl,
-        width: 160,
-        height: 160,
+        width: size,
+        height: size,
         fit: BoxFit.cover,
         errorBuilder: (context, error, stackTrace) => placeholder,
       ),
@@ -97,91 +97,156 @@ class NowPlayingScreen extends ConsumerWidget {
         state.status != PlaybackStatus.idle &&
         !state.isBusy &&
         state.status != PlaybackStatus.error;
+    final artSize = (MediaQuery.sizeOf(context).height * 0.3).clamp(
+      140.0,
+      260.0,
+    );
     return Scaffold(
       appBar: AppBar(title: const Text('Now Playing')),
       body: track == null
           ? const Center(child: Text('Nothing is playing.'))
-          : SafeArea(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Center(child: _artwork(context, state)),
-                    const SizedBox(height: 24),
-                    Text(
-                      track.trackName,
-                      style: theme.textTheme.headlineSmall,
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      track.trackArtist,
-                      style: theme.textTheme.titleMedium,
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      track.playlistGenre,
-                      style: theme.textTheme.bodyMedium,
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      '30-second preview',
-                      style: theme.textTheme.labelMedium,
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 16),
-                    if (state.isBusy)
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(strokeWidth: 2),
+          : Container(
+              decoration: const BoxDecoration(gradient: AppPalette.screenGlow),
+              child: SafeArea(
+                top: false,
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Center(
+                        child: Container(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(28),
+                            boxShadow: [
+                              BoxShadow(
+                                color: AppPalette.primary.withValues(
+                                  alpha: 0.38,
+                                ),
+                                blurRadius: 36,
+                                offset: const Offset(0, 16),
+                              ),
+                            ],
                           ),
-                          const SizedBox(width: 12),
-                          Text(_statusLabel(state.status)),
-                        ],
-                      )
-                    else if (state.status == PlaybackStatus.error)
+                          child: _artwork(context, state, artSize),
+                        ),
+                      ),
+                      const SizedBox(height: 20),
                       Text(
-                        state.errorMessage ??
-                            'Preview not available for this track',
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.error,
+                        track.trackName,
+                        style: theme.textTheme.headlineSmall?.copyWith(
+                          color: theme.colorScheme.onSurface,
                         ),
                         textAlign: TextAlign.center,
-                      )
-                    else
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 6),
                       Text(
-                        _statusLabel(state.status),
-                        style: theme.textTheme.bodyMedium,
+                        track.trackArtist,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
                         textAlign: TextAlign.center,
                       ),
-                    const SizedBox(height: 20),
-                    LinearProgressIndicator(value: state.progress),
-                    const SizedBox(height: 8),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(formatMilliseconds(state.positionMs)),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 10,
+                        runSpacing: 6,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.primary.withValues(
+                                alpha: 0.16,
+                              ),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              track.playlistGenre,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: theme.colorScheme.primary,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            '30-second preview',
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      if (state.isBusy)
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            const SizedBox(width: 10),
+                            Text(_statusLabel(state.status)),
+                          ],
+                        )
+                      else if (state.status == PlaybackStatus.error)
                         Text(
-                          '${(state.progress * 100).round()}% • '
-                          '${formatMilliseconds(state.durationMs)}',
+                          state.errorMessage ??
+                              'Preview not available for this track',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: theme.colorScheme.error,
+                          ),
+                          textAlign: TextAlign.center,
+                        )
+                      else
+                        Text(
+                          _statusLabel(state.status),
+                          style: theme.textTheme.bodyMedium,
+                          textAlign: TextAlign.center,
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 20),
-                    Wrap(
-                      alignment: WrapAlignment.center,
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        if (state.canPause || state.canResume)
-                          OutlinedButton.icon(
+                      const SizedBox(height: 10),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(999),
+                        child: LinearProgressIndicator(
+                          value: state.progress,
+                          minHeight: 6,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            formatMilliseconds(state.positionMs),
+                            style: theme.textTheme.labelMedium,
+                          ),
+                          Text(
+                            '${(state.progress * 100).round()}% • '
+                            '${formatMilliseconds(state.durationMs)}',
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      if (state.canPause || state.canResume)
+                        Center(
+                          child: FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size(168, 54),
+                              shape: const StadiumBorder(),
+                              backgroundColor: AppPalette.primary,
+                              foregroundColor: Colors.white,
+                            ),
                             onPressed: () => unawaited(
                               _run(
                                 context,
@@ -190,50 +255,129 @@ class NowPlayingScreen extends ConsumerWidget {
                             ),
                             icon: Icon(
                               state.canPause
-                                  ? Icons.pause
-                                  : Icons.play_arrow,
+                                  ? Icons.pause_rounded
+                                  : Icons.play_arrow_rounded,
                             ),
                             label: Text(state.canPause ? 'Pause' : 'Play'),
                           ),
-                        OutlinedButton.icon(
-                          onPressed: state.canFinalize
-                              ? () => unawaited(_run(context, player.skip))
-                              : null,
-                          icon: const Icon(Icons.skip_next),
-                          label: const Text('Skip'),
                         ),
-                        FilledButton.tonalIcon(
-                          onPressed: canLike
-                              ? () =>
-                                    unawaited(_run(context, player.toggleLike))
-                              : null,
-                          icon: Icon(
-                            state.liked
-                                ? Icons.favorite
-                                : Icons.favorite_border,
+                      const SizedBox(height: 14),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        children: [
+                          _ActionButton(
+                            icon: state.liked
+                                ? Icons.favorite_rounded
+                                : Icons.favorite_border_rounded,
+                            label: state.liked ? 'Liked' : 'Like',
+                            highlighted: state.liked,
+                            onTap: canLike
+                                ? () =>
+                                      unawaited(_run(context, player.toggleLike))
+                                : null,
                           ),
-                          label: Text(state.liked ? 'Liked' : 'Like'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: state.canFinalize
-                              ? () => unawaited(_run(context, player.dislike))
-                              : null,
-                          icon: const Icon(Icons.thumb_down),
-                          label: const Text('Dislike'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: canReplay
-                              ? () => unawaited(_run(context, player.replay))
-                              : null,
-                          icon: const Icon(Icons.replay),
-                          label: const Text('Replay'),
-                        ),
-                      ],
-                    ),
-                  ],
+                          _ActionButton(
+                            icon: Icons.skip_next_rounded,
+                            label: 'Skip',
+                            onTap: state.canFinalize
+                                ? () => unawaited(_run(context, player.skip))
+                                : null,
+                          ),
+                          _ActionButton(
+                            icon: Icons.thumb_down_alt_rounded,
+                            label: 'Dislike',
+                            onTap: state.canFinalize
+                                ? () =>
+                                      unawaited(_run(context, player.dislike))
+                                : null,
+                          ),
+                          _ActionButton(
+                            icon: Icons.replay_rounded,
+                            label: 'Replay',
+                            onTap: canReplay
+                                ? () => unawaited(_run(context, player.replay))
+                                : null,
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
+    );
+  }
+}
+
+/// Circular icon action with a caption underneath.
+class _ActionButton extends StatelessWidget {
+  const _ActionButton({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.highlighted = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onTap;
+  final bool highlighted;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final enabled = onTap != null;
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: label,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(18),
+        child: Opacity(
+          opacity: enabled ? 1 : 0.4,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 46,
+                  height: 46,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: highlighted
+                        ? AppPalette.secondary.withValues(alpha: 0.2)
+                        : theme.colorScheme.surfaceContainerHigh,
+                    border: Border.all(
+                      color: highlighted
+                          ? AppPalette.secondary
+                          : theme.colorScheme.outlineVariant,
+                    ),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: 22,
+                    color: highlighted
+                        ? AppPalette.secondary
+                        : theme.colorScheme.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  label,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: enabled
+                        ? theme.colorScheme.onSurface
+                        : theme.colorScheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import '../api.dart';
 import '../db.dart';
 import '../player.dart';
+import '../theme.dart';
 
 /// Time bucket label for a local timestamp (PLAN section 6).
 String timeBucketLabel(DateTime localTime) {
@@ -42,9 +43,7 @@ class RecommendationsView {
 ///
 /// When the backend is unreachable, the last cached list is returned with
 /// [RecommendationsView.offline] set instead.
-final recommendationsProvider = FutureProvider<RecommendationsView>((
-  ref,
-) async {
+final recommendationsProvider = FutureProvider<RecommendationsView>((ref) async {
   final settings = ref.watch(settingsProvider);
   final db = ref.watch(databaseProvider);
   final api = ref.watch(apiClientProvider);
@@ -120,8 +119,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       if (!mounted) {
         return;
       }
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('$error')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('$error')));
     } catch (_) {
       if (!mounted) {
         return;
@@ -162,7 +162,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             context,
             bucket: bucket,
             child: const Padding(
-              padding: EdgeInsets.only(top: 160),
+              padding: EdgeInsets.only(top: 120),
               child: Center(child: CircularProgressIndicator()),
             ),
           ),
@@ -170,18 +170,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             context,
             bucket: bucket,
             child: Padding(
-              padding: const EdgeInsets.only(top: 120),
-              child: Column(
-                children: [
-                  const Icon(Icons.error_outline, size: 48),
-                  const SizedBox(height: 12),
-                  Text('$error', textAlign: TextAlign.center),
-                  const SizedBox(height: 12),
-                  OutlinedButton(
-                    onPressed: () => unawaited(_refresh()),
-                    child: const Text('Retry'),
-                  ),
-                ],
+              padding: const EdgeInsets.only(top: 72),
+              child: _ErrorCard(
+                message: '$error',
+                onRetry: () => unawaited(_refresh()),
               ),
             ),
           ),
@@ -198,12 +190,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }) {
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.all(16),
-      children: [
-        _HomeHeader(bucket: bucket),
-        const SizedBox(height: 12),
-        child,
-      ],
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 32),
+      children: [_HomeHero(bucket: bucket), const SizedBox(height: 20), child],
     );
   }
 
@@ -213,37 +201,52 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     String bucket,
   ) {
     final theme = Theme.of(context);
+    final count = view.recommendations.length;
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 32),
       children: [
-        _HomeHeader(bucket: bucket, modelVersion: view.modelVersion),
-        const SizedBox(height: 12),
+        _HomeHero(
+          bucket: bucket,
+          modelVersion: view.modelVersion,
+          trackCount: count,
+        ),
+        const SizedBox(height: 20),
         if (view.offline) ...[
           _OfflineBanner(fetchedAt: view.fetchedAt),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
         ],
         if (view.recommendations.isEmpty)
           Padding(
-            padding: const EdgeInsets.only(top: 96),
-            child: Center(
-              child: Text(
-                view.offline
-                    ? 'No cached recommendations yet. Connect to the backend '
-                          'and pull to refresh.'
-                    : 'No recommendations yet. Pull down to refresh.',
-                textAlign: TextAlign.center,
-              ),
+            padding: const EdgeInsets.only(top: 56),
+            child: _EmptyState(
+              offline: view.offline,
             ),
           )
-        else
-          for (final item in view.recommendations)
+        else ...[
+          Row(
+            children: [
+              Text('Your mix', style: theme.textTheme.titleLarge),
+              const Spacer(),
+              Text(
+                '$count ${count == 1 ? 'track' : 'tracks'}',
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          for (var i = 0; i < view.recommendations.length; i++)
             _RecommendationCard(
-              item: item,
-              loading: _openingTrackId == item.trackId,
-              onTap: () => unawaited(_openRecommendation(item)),
+              item: view.recommendations[i],
+              index: i,
+              loading: _openingTrackId == view.recommendations[i].trackId,
+              onTap: () =>
+                  unawaited(_openRecommendation(view.recommendations[i])),
             ),
-        if (view.recommendations.isNotEmpty && view.fetchedAt != null)
+        ],
+        if (count > 0 && view.fetchedAt != null)
           Padding(
             padding: const EdgeInsets.only(top: 8),
             child: Center(
@@ -260,33 +263,142 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 }
 
-/// Heading with the current time bucket and optional model version.
-class _HomeHeader extends StatelessWidget {
-  const _HomeHeader({required this.bucket, this.modelVersion});
+/// Gradient hero banner with the current time bucket and model version.
+class _HomeHero extends StatelessWidget {
+  const _HomeHero({
+    required this.bucket,
+    this.modelVersion,
+    this.trackCount = 0,
+  });
 
   final String bucket;
   final String? modelVersion;
+  final int trackCount;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('Recommended for you now', style: theme.textTheme.headlineSmall),
-        const SizedBox(height: 6),
-        Row(
-          children: [
-            Icon(Icons.schedule, size: 18, color: theme.colorScheme.primary),
-            const SizedBox(width: 6),
-            Text(bucket, style: theme.textTheme.titleMedium),
-            if (modelVersion != null && modelVersion!.isNotEmpty) ...[
-              const Spacer(),
-              Text('model $modelVersion', style: theme.textTheme.labelSmall),
-            ],
-          ],
-        ),
-      ],
+    return Container(
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        gradient: AppPalette.brandGradient,
+        borderRadius: BorderRadius.circular(26),
+        boxShadow: [
+          BoxShadow(
+            color: AppPalette.primary.withValues(alpha: 0.35),
+            blurRadius: 28,
+            offset: const Offset(0, 14),
+          ),
+        ],
+      ),
+      child: Stack(
+        children: [
+          Positioned(
+            right: -36,
+            top: -48,
+            child: Container(
+              width: 150,
+              height: 150,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.white.withValues(alpha: 0.12),
+              ),
+            ),
+          ),
+          Positioned(
+            right: 28,
+            bottom: -54,
+            child: Container(
+              width: 110,
+              height: 110,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.white.withValues(alpha: 0.08),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.schedule,
+                        size: 15,
+                        color: Colors.white,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        bucket,
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'Recommended for you now',
+                  style: theme.textTheme.headlineSmall?.copyWith(
+                    color: Colors.white,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'A fresh mix tuned to your listening and this time of day.',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: Colors.white.withValues(alpha: 0.82),
+                  ),
+                ),
+                if ((modelVersion != null && modelVersion!.isNotEmpty) ||
+                    trackCount > 0) ...[
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      if (trackCount > 0) ...[
+                        const Icon(
+                          Icons.queue_music,
+                          size: 16,
+                          color: Colors.white70,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '$trackCount picks',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: Colors.white70,
+                          ),
+                        ),
+                      ],
+                      const Spacer(),
+                      if (modelVersion != null && modelVersion!.isNotEmpty)
+                        Text(
+                          'model $modelVersion',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: Colors.white70,
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -298,26 +410,117 @@ class _OfflineBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final suffix = fetchedAt == null
         ? ''
         : ' (updated ${_formatTimestamp(fetchedAt)})';
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: theme.colorScheme.errorContainer,
-        borderRadius: BorderRadius.circular(8),
+        color: const Color(0xFF2B2110),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFF4A3A16)),
       ),
       child: Row(
         children: [
-          Icon(Icons.cloud_off, color: theme.colorScheme.onErrorContainer),
-          const SizedBox(width: 8),
+          const Icon(Icons.cloud_off, color: Color(0xFFF6C453), size: 22),
+          const SizedBox(width: 10),
           Expanded(
             child: Text(
               'Offline - showing cached recommendations$suffix',
-              style: TextStyle(color: theme.colorScheme.onErrorContainer),
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: const Color(0xFFF6DFAF),
+              ),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EmptyState extends StatelessWidget {
+  const _EmptyState({required this.offline});
+
+  final bool offline;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Center(
+      child: Column(
+        children: [
+          Container(
+            width: 84,
+            height: 84,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: AppPalette.brandGradient,
+            ),
+            child: const Icon(
+              Icons.music_off,
+              size: 38,
+              color: Colors.white,
+            ),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            'Nothing queued yet',
+            style: theme.textTheme.titleMedium,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            offline
+                ? 'No cached recommendations yet. Connect to the backend '
+                      'and pull to refresh.'
+                : 'No recommendations yet. Pull down to refresh.',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ErrorCard extends StatelessWidget {
+  const _ErrorCard({required this.message, required this.onRetry});
+
+  final String message;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Center(
+      child: Column(
+        children: [
+          Container(
+            width: 72,
+            height: 72,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: theme.colorScheme.errorContainer,
+            ),
+            child: Icon(
+              Icons.error_outline,
+              size: 34,
+              color: theme.colorScheme.onErrorContainer,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text('Could not load recommendations', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 6),
+          Text(
+            message,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 16),
+          OutlinedButton.icon(
+            onPressed: onRetry,
+            icon: const Icon(Icons.refresh),
+            label: const Text('Retry'),
           ),
         ],
       ),
@@ -328,58 +531,128 @@ class _OfflineBanner extends StatelessWidget {
 class _RecommendationCard extends StatelessWidget {
   const _RecommendationCard({
     required this.item,
+    required this.index,
     required this.loading,
     required this.onTap,
   });
 
   final Recommendation item;
+  final int index;
   final bool loading;
   final VoidCallback onTap;
+
+  static const List<LinearGradient> _artGradients = [
+    LinearGradient(
+      colors: [Color(0xFF8B5CF6), Color(0xFFEC4899)],
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+    ),
+    LinearGradient(
+      colors: [Color(0xFF38BDF8), Color(0xFF6366F1)],
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+    ),
+    LinearGradient(
+      colors: [Color(0xFFF97316), Color(0xFFEC4899)],
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+    ),
+    LinearGradient(
+      colors: [Color(0xFF14B8A6), Color(0xFF3B82F6)],
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+    ),
+  ];
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final gradient = _artGradients[index % _artGradients.length];
     return Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      child: ListTile(
-        leading: const CircleAvatar(child: Icon(Icons.music_note)),
-        title: Text(item.trackName),
-        subtitle: Text('${item.trackArtist} • ${item.playlistGenre}'),
-        trailing: loading
-            ? const SizedBox(
-                width: 24,
-                height: 24,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  if (item.explore)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.tertiaryContainer,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Text(
-                        'Explore',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: theme.colorScheme.onTertiaryContainer,
-                        ),
+      margin: const EdgeInsets.only(bottom: 10),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: loading ? null : onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            children: [
+              Container(
+                width: 52,
+                height: 52,
+                decoration: BoxDecoration(
+                  gradient: gradient,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: const Icon(Icons.music_note, color: Colors.white),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      item.trackName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontSize: 16,
+                        color: theme.colorScheme.onSurface,
                       ),
                     ),
-                  if (item.explore) const SizedBox(height: 4),
-                  Text(
-                    item.score.toStringAsFixed(2),
-                    style: theme.textTheme.labelSmall,
-                  ),
-                ],
+                    const SizedBox(height: 3),
+                    Text(
+                      '${item.trackArtist} • ${item.playlistGenre}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ],
+                ),
               ),
-        onTap: loading ? null : onTap,
+              const SizedBox(width: 8),
+              if (loading)
+                const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    if (item.explore)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.tertiaryContainer,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          'Explore',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: theme.colorScheme.onTertiaryContainer,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    if (item.explore) const SizedBox(height: 4),
+                    Text(
+                      item.score.toStringAsFixed(2),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.primary,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }
