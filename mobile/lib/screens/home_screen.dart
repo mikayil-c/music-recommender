@@ -8,6 +8,7 @@ import '../api.dart';
 import '../db.dart';
 import '../player.dart';
 import '../theme.dart';
+import '../widgets/recommendation_card.dart';
 
 /// Time bucket label for a local timestamp (PLAN section 6).
 String timeBucketLabel(DateTime localTime) {
@@ -221,28 +222,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
     setState(() => _openingTrackId = item.trackId);
     try {
-      final track = await ref.read(apiClientProvider).getTrack(item.trackId);
-      if (!mounted) {
-        return;
-      }
-      unawaited(
-        ref.read(playerProvider.notifier).play(track, source: 'recommendation'),
-      );
-      context.push('/now-playing');
-    } on ApiException catch (error) {
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('$error')));
-    } catch (_) {
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Could not start playback')));
+      await playRecommendation(context: context, ref: ref, item: item);
     } finally {
       if (mounted) {
         setState(() => _openingTrackId = null);
@@ -323,6 +303,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   ) {
     final theme = Theme.of(context);
     final count = view.recommendations.length;
+    final preview = view.recommendations.take(3).toList();
     final seenTrackIds = view.recommendations
         .map((item) => item.trackId)
         .toSet();
@@ -364,14 +345,46 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             ],
           ),
           const SizedBox(height: 12),
-          for (var i = 0; i < view.recommendations.length; i++)
-            _RecommendationCard(
-              item: view.recommendations[i],
-              index: i,
-              loading: _openingTrackId == view.recommendations[i].trackId,
-              onTap: () =>
-                  unawaited(_openRecommendation(view.recommendations[i])),
+          Card(
+            margin: EdgeInsets.zero,
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: () => context.push('/recommendations'),
+              child: Column(
+                children: [
+                  const SizedBox(height: 4),
+                  for (var i = 0; i < preview.length; i++)
+                    RecommendationTile(
+                      item: preview[i],
+                      index: i,
+                      loading: _openingTrackId == preview[i].trackId,
+                      onTap: () => unawaited(_openRecommendation(preview[i])),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          'See all $count ${count == 1 ? 'track' : 'tracks'}',
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            color: theme.colorScheme.primary,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(
+                          Icons.arrow_forward_ios,
+                          size: 12,
+                          color: theme.colorScheme.primary,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
+          ),
         ],
         if (count > 0 && view.fetchedAt != null)
           Padding(
@@ -696,136 +709,6 @@ class _ErrorCard extends StatelessWidget {
             label: const Text('Retry'),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _RecommendationCard extends StatelessWidget {
-  const _RecommendationCard({
-    required this.item,
-    required this.index,
-    required this.loading,
-    required this.onTap,
-  });
-
-  final Recommendation item;
-  final int index;
-  final bool loading;
-  final VoidCallback onTap;
-
-  static const List<LinearGradient> _artGradients = [
-    LinearGradient(
-      colors: [Color(0xFF8B5CF6), Color(0xFFEC4899)],
-      begin: Alignment.topLeft,
-      end: Alignment.bottomRight,
-    ),
-    LinearGradient(
-      colors: [Color(0xFF38BDF8), Color(0xFF6366F1)],
-      begin: Alignment.topLeft,
-      end: Alignment.bottomRight,
-    ),
-    LinearGradient(
-      colors: [Color(0xFFF97316), Color(0xFFEC4899)],
-      begin: Alignment.topLeft,
-      end: Alignment.bottomRight,
-    ),
-    LinearGradient(
-      colors: [Color(0xFF14B8A6), Color(0xFF3B82F6)],
-      begin: Alignment.topLeft,
-      end: Alignment.bottomRight,
-    ),
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final gradient = _artGradients[index % _artGradients.length];
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: loading ? null : onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              Container(
-                width: 52,
-                height: 52,
-                decoration: BoxDecoration(
-                  gradient: gradient,
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: const Icon(Icons.music_note, color: Colors.white),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      item.trackName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontSize: 16,
-                        color: theme.colorScheme.onSurface,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      '${item.trackArtist} • ${item.playlistGenre}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall,
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              if (loading)
-                const SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              else
-                Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    if (item.explore)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: theme.colorScheme.tertiaryContainer,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          'Explore',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: theme.colorScheme.onTertiaryContainer,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                    if (item.explore) const SizedBox(height: 4),
-                    Text(
-                      item.score.toStringAsFixed(2),
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.primary,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-            ],
-          ),
-        ),
       ),
     );
   }

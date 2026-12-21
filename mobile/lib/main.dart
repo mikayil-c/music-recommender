@@ -10,6 +10,7 @@ import 'screens/home_screen.dart';
 import 'screens/library_screen.dart';
 import 'screens/now_playing_screen.dart';
 import 'screens/onboarding_screen.dart';
+import 'screens/recommendations_screen.dart';
 import 'screens/search_screen.dart';
 import 'screens/settings_screen.dart';
 import 'theme.dart';
@@ -141,6 +142,10 @@ class _MusicAppState extends ConsumerState<MusicApp>
               ],
             ),
           ],
+        ),
+        GoRoute(
+          path: '/recommendations',
+          builder: (context, state) => const RecommendationsScreen(),
         ),
         GoRoute(
           path: '/now-playing',
