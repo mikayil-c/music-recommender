@@ -679,6 +679,11 @@ void main() {
       find.text('Taste picks not tied to the time of day.'),
       findsOneWidget,
     );
+    await tester.scrollUntilVisible(
+      find.text('General Song'),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(find.text('General Song'), findsOneWidget);
     expect(find.text('Context Song'), findsOneWidget);
 
@@ -730,7 +735,7 @@ void main() {
       clock: () => DateTime(2026, 12, 17, 14, 0),
     );
     expect(find.text('Context First'), findsOneWidget);
-    expect(find.text('General First'), findsOneWidget);
+    expect(find.text('General First'), findsNothing);
 
     api.response = const RecommendResponse(
       modelVersion: 'v0.6',
@@ -767,6 +772,11 @@ void main() {
 
     expect(find.text('Context Second'), findsOneWidget);
     expect(find.text('Context First'), findsNothing);
+    await tester.scrollUntilVisible(
+      find.text('General Second'),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(find.text('General Second'), findsOneWidget);
     expect(find.text('General First'), findsNothing);
     final contextCalls = api.callsFor('context');
@@ -775,6 +785,71 @@ void main() {
     expect(generalCalls.length, greaterThanOrEqualTo(2));
     expect(contextCalls.first.seed, isNot(contextCalls.last.seed));
     expect(generalCalls.first.seed, isNot(generalCalls.last.seed));
+
+    await disposeApp(tester, db, container);
+  });
+
+  testWidgets('home previews three mix tracks and opens the full list', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final api = _FakeRecommenderApi(
+      response: RecommendResponse(
+        modelVersion: 'v0.6',
+        recommendations: [
+          for (var i = 1; i <= 5; i++)
+            Recommendation(
+              trackId: 'track-$i',
+              trackName: 'Mix Track $i',
+              trackArtist: 'Artist $i',
+              playlistGenre: 'pop',
+              score: 1.0 - i / 10,
+              explore: false,
+            ),
+        ],
+      ),
+    );
+    final container = await pumpApp(
+      tester,
+      db: db,
+      api: api,
+      clock: () => DateTime(2026, 12, 17, 8, 30),
+    );
+
+    expect(find.text('Your mix'), findsOneWidget);
+    expect(find.text('Mix Track 1'), findsOneWidget);
+    expect(find.text('Mix Track 2'), findsOneWidget);
+    expect(find.text('Mix Track 3'), findsOneWidget);
+    expect(find.text('Mix Track 4'), findsNothing);
+    expect(find.text('Mix Track 5'), findsNothing);
+    await tester.scrollUntilVisible(
+      find.text('See all 5 tracks'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(find.text('See all 5 tracks'));
+    await tester.pumpAndSettle();
+    expect(find.text('See all 5 tracks'), findsOneWidget);
+
+    await tester.tap(find.text('See all 5 tracks'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('All recommendations'), findsOneWidget);
+    expect(find.text('Mix Track 1'), findsOneWidget);
+    expect(find.text('Mix Track 2'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Mix Track 5'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('Mix Track 4'), findsOneWidget);
+    expect(find.text('Mix Track 5'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Mix Track 4'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Mix Track 4'));
+    await tester.pumpAndSettle();
+    expect(find.text('Now Playing'), findsOneWidget);
 
     await disposeApp(tester, db, container);
   });
