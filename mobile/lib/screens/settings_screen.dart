@@ -14,7 +14,7 @@ final demoUsersAssetProvider = FutureProvider<List<DemoUser>>((ref) async {
   return parseDemoUsers(text);
 });
 
-/// Settings screen for backend URL, speed multiplier and local data.
+/// Settings screen for backend URL and local data.
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
 
@@ -85,19 +85,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       if (mounted) {
         setState(() => _savingUrl = false);
       }
-    }
-  }
-
-  Future<void> _setSpeed(int multiplier) async {
-    try {
-      await ref.read(settingsProvider.notifier).setSpeedMultiplier(multiplier);
-    } catch (_) {
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not save playback speed')),
-      );
     }
   }
 
@@ -238,9 +225,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
-    final selectedSpeed = const [1, 10, 60].contains(settings.speedMultiplier)
-        ? settings.speedMultiplier
-        : 1;
     return Scaffold(
       appBar: AppBar(title: const Text('Settings')),
       body: ListView(
@@ -270,25 +254,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     )
                   : const Text('Save'),
             ),
-          ),
-          const Divider(height: 32),
-          Text(
-            'Simulated player speed',
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-          const SizedBox(height: 8),
-          SegmentedButton<int>(
-            segments: const [
-              ButtonSegment(value: 1, label: Text('1x')),
-              ButtonSegment(value: 10, label: Text('10x')),
-              ButtonSegment(value: 60, label: Text('60x')),
-            ],
-            selected: {selectedSpeed},
-            onSelectionChanged: (selection) {
-              if (selection.isNotEmpty) {
-                unawaited(_setSpeed(selection.first));
-              }
-            },
           ),
           const Divider(height: 32),
           Text(

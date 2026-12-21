@@ -17,13 +17,13 @@ class LibraryScreen extends ConsumerStatefulWidget {
 }
 
 class _LibraryScreenState extends ConsumerState<LibraryScreen> {
-  Future<void> _playTrack(
+  void _playTrack(
     String trackId,
     String trackName,
     String trackArtist,
     String genre,
     int durationMs,
-  ) async {
+  ) {
     final track = Track(
       trackId: trackId,
       trackName: trackName,
@@ -31,20 +31,8 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       playlistGenre: genre,
       durationMs: durationMs,
     );
-    try {
-      await ref.read(playerProvider.notifier).play(track, source: 'library');
-      if (!mounted) {
-        return;
-      }
-      context.push('/now-playing');
-    } catch (_) {
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Could not start playback')));
-    }
+    unawaited(ref.read(playerProvider.notifier).play(track, source: 'library'));
+    context.push('/now-playing');
   }
 
   @override

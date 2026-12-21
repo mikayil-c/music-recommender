@@ -57,13 +57,21 @@ cd mobile && flutter test && flutter analyze
 flowchart LR
     subgraph Device["User device - Flutter app (mobile/)"]
         Screens["Screens: Home, Search, Library, Now Playing, Settings"]
-        Player["Simulated player (player.dart)"]
+        Player["Audio player (player.dart)"]
+        Preview["Preview resolver (preview.dart)"]
         DB[("drift SQLite: listen_events, liked_tracks, settings, cached_recommendations")]
         Screens --> Player
+        Player --> Preview
         Player -->|"records listening event"| DB
         DB -->|"last 500 events, now, session, genres"| Screens
         DB -->|"offline cache"| Screens
     end
+
+    Apple["Apple iTunes Search API + CDN"]
+
+    Preview -->|"track title + artist only"| Apple
+    Apple -->|"previewUrl, artworkUrl100"| Preview
+    Player -->|"streams 30-second preview"| Apple
 
     subgraph Server["Stateless FastAPI backend (backend/main.py)"]
         API["GET /health, /tracks/search, /tracks/:id, /tracks/:id/similar; POST /recommend"]
@@ -79,7 +87,7 @@ flowchart LR
 ```
 
 **Where user data lives.** Listening events, liked tracks, settings (backend URL, favorite
-genres, speed multiplier, local user id) and cached recommendations are written only to the
+genres, local user id) and cached recommendations are written only to the
 on-device SQLite database (`mobile/lib/db.dart`). The app has no account system, no cloud
 sync and no server-side database. On each Home refresh it sends `now`, `session_id`,
 `favorite_genres` and the last 500 events as the request body of `POST /recommend`; Search
@@ -87,8 +95,12 @@ and track/browse lookups send only a query string or track id. The backend build
 profile in memory for that single request, returns recommendations and discards the
 events. It never logs, caches or writes request data to disk (covered by
 `test_backend_is_stateless_and_writes_no_files`); the only files it reads are the read-only
-model artifacts in `data/`. The local development server uses plain HTTP and open CORS —
-put it behind HTTPS and restrict origins before exposing it outside local development.
+model artifacts in `data/`. To play a track, the app separately sends only the song title
+and artist to Apple's iTunes Search API; no user id, listening history, liked tracks or
+settings are sent to Apple. The returned preview URL stays in memory for the app session
+and audio is streamed from Apple's CDN — nothing is downloaded to or stored on the device.
+The local development server uses plain HTTP and open CORS — put it behind HTTPS and
+restrict origins before exposing it outside local development.
 
 ## Design decisions
 
@@ -222,8 +234,9 @@ the last 24 hours or disliked in the last 30 days, and ranks by best profile sim
 
 The `mobile/` app stores all user data locally in a drift (SQLite) database and talks to
 the stateless backend for catalog search. Local tables: `listen_events` (the PLAN §6
-schema), `liked_tracks`, `settings` (favorite genres, backend URL, speed multiplier, local
-user id) and `cached_recommendations` (offline fallback).
+schema), `liked_tracks`, `settings` (favorite genres, backend URL, local user id; the
+legacy speed multiplier column stays unused) and `cached_recommendations` (offline
+fallback).
 
 Run the app against a local backend:
 
@@ -259,14 +272,56 @@ flutter analyze
 After changing the drift table definitions in `lib/db.dart`, regenerate `lib/db.g.dart` with
 `dart run build_runner build`.
 
+### Audio previews (v1.1)
+
+Playback uses real **30-second song previews** instead of a timer. When the user opens a
+track from Home, Search or Library, the app makes one lookup request to the Apple iTunes
+Search API (`GET https://itunes.apple.com/search` with `term`, `media=music`,
+`entity=song`, `limit=10`, `country=US`, 8-second timeout). Only the song title and artist
+(normalized into the search term) are sent; no user id, history or settings leave the
+device for this lookup. The first accepted result supplies `previewUrl` (30 s m4a) and
+`artworkUrl100`; the URL is kept only in an in-memory `Map<trackId, PreviewInfo>` for the
+app session and is never persisted. `just_audio` streams the audio directly from Apple's
+CDN: nothing is downloaded to disk or stored, and there is no prefetching, bulk lookup,
+queue, seek, autoplay or background playback. Lookups happen only when the user opens a
+track, because the iTunes Search API allows roughly 20 calls per minute.
+
+Matching is strict, with no guessing. Titles are lowercased, text inside `(...)` and
+`[...]` is removed, everything from ` - ` onward is cut, everything from
+`feat.`/`feat`/`ft.` onward is cut, punctuation is removed and whitespace is collapsed.
+Artists are lowercased, stripped of punctuation and whitespace-collapsed. A result is
+accepted only if it has a non-empty `previewUrl`, its normalized title equals the track's
+normalized title and one normalized artist string contains the other; the first accepted
+result wins, otherwise the track is unavailable. On a sample of 100 random tracks from
+`tracks.parquet` (seed 42) queried with 3.5 s pauses, **84/100 (84.0%) matched**.
+Unmatched tracks show "Preview not available for this track" and write no listening
+event; network/API errors show a short error message and also write no event.
+
+In `listen_events`, `duration_ms` is now the preview length reported by the player
+(30000 ms fallback), not the catalog full-song duration returned by the backend.
+`listened_ms` is the playback position in ms clamped to `[0, duration_ms]`, `started_at`
+is the moment the player first reaches the playing state, natural completion records
+`play` with `completion_ratio` 1.0, and the pause button pauses audio without writing an
+event. Skipping, liking, disliking, replaying and app lifecycle
+paused/hidden/detached follow the same event rules as before (app pause saves one
+partial-listen event).
+
+Limitations: previews are 30 seconds, not full songs; availability depends on Apple's
+catalog and the strict matcher (about 84% on the sampled catalog), so older, regional or
+non-mainstream tracks may be unavailable, and playback requires an internet connection.
+Audio is Android-only and is not cached for offline playback. The iTunes Search API and
+previews are provided under Apple's terms; review Apple's terms of service before any
+public release or distribution of the app.
+
 What is in v0.7:
 
 - Onboarding picks favorite genres and stores them locally.
 - Search calls `GET /tracks/search` on the backend and plays the selected track.
-- Now Playing runs the simulated player (no audio): a timer advances the position with a
-  1x, 10x or 60x speed setting; Skip, Like, Dislike and Replay record listening events with
-  the section 6 action and completion-ratio rules. Events are written when the track ends,
-  is skipped/disliked, is replayed, or when the app is paused/closed (partial listen saved).
+- Now Playing ran the v0.7 simulated player (no audio; replaced in v1.1 by real 30-second
+  previews): a timer advanced the position with a 1x, 10x or 60x speed setting; Skip,
+  Like, Dislike and Replay recorded listening events with the section 6 action and
+  completion-ratio rules. Events are written when the track ends, is skipped/disliked, is
+  replayed, or when the app is paused/closed (partial listen saved).
 - Library shows liked tracks and the full persisted listening history; everything survives
   an app restart.
 - Settings edits the backend URL, the playback speed and has Clear all data.
@@ -317,6 +372,27 @@ What is in v1.0:
 - Release cleanup: the backend reports `model_version: v1.0`, and the pipeline, backend,
   Python tests, Flutter tests and analysis were re-verified from a clean clone.
 
+What is in v1.1:
+
+- Replaced the simulated timer player and the 1x/10x/60x speed multiplier with real
+  30-second preview playback streamed by `just_audio` (Android), with artwork, a
+  "30-second preview" label, a read-only progress bar, play/pause, skip, like, dislike
+  and replay on Now Playing; Home, Search and Library all start playback through the
+  same flow.
+- Added `lib/preview.dart` with strict title/artist normalization and matching, an
+  in-memory session-only `PreviewInfo` cache, `PreviewNotFound`/`PreviewServiceError`,
+  and an 8-second `dio` lookup against the iTunes Search API only when a track is opened.
+- Rewrote `lib/player.dart` around the `AudioBackend` abstraction (`JustAudioBackend`
+  in the app, `FakeAudioBackend` only under `test/`) with resolving/loading/paused/error
+  states. `listen_events.duration_ms` is now the preview length reported by the player
+  (30000 fallback); the drift schema is unchanged and the legacy settings speed column
+  remains unused.
+- Added normalization/matching unit tests and rewrote the player tests around the fake
+  backend (completion, early/late skip, like/dislike/replay, pause, lifecycle, session
+  boundary, unavailable and failed loads).
+- README documents preview playback, the 84.0% measured match rate on 100 tracks and the
+  preview/Apple terms limitations.
+
 ## Tests
 
 ```bash
@@ -353,6 +429,34 @@ git checkout -b restore-v0.1 v0.1   # continue working from it
 Never rewrite history or force-push.
 
 ## Version notes
+
+### v1.1 - Real audio previews
+
+- The app now plays real 30-second previews from the Apple iTunes Search API using
+  `just_audio` on Android. Lookups use `dio` with an 8-second timeout, run only when the
+  user opens a track, and cache `PreviewInfo` in memory for the session; preview URLs are
+  never persisted and audio is streamed from Apple's CDN without downloading or caching
+  files. Only the track title and artist are sent to Apple's search API.
+- Strict matching (normalized titles must be equal; one normalized artist string must
+  contain the other; non-empty `previewUrl`) matched 84/100 random catalog tracks
+  (seed 42, 3.5 s between requests). Unavailable tracks and network/API errors show an
+  error on Now Playing and write no listening event.
+- `lib/player.dart` is rebuilt around `AudioBackend`/`JustAudioBackend` with states
+  `idle, resolving, loading, playing, paused, completed, skipped, disliked, interrupted,
+  error`; `FakeAudioBackend` lives only under `test/`. The simulated timer player and the
+  speed multiplier were removed from logic and UI (the drift settings column is left
+  unused, schema version 1 unchanged).
+- Event recording uses the preview duration reported by the player (fallback 30000 ms):
+  `started_at` is when playback first reaches the playing state, natural completion is
+  `play` with ratio 1.0, skip/like/dislike/replay and lifecycle pause keep the same
+  rules, pause writes no event, and app pause/hidden/detached saves exactly one partial
+  event per track.
+- Now Playing shows title, artist, genre, artwork with an error placeholder, the
+  "30-second preview" label, a read-only progress bar, play/pause, skip, like, dislike,
+  replay, a spinner while resolving/loading and error text; Home, Search and Library use
+  the same playback flow.
+- Verification: `flutter analyze` clean; `flutter test` 53 passed; `pytest` 41 passed
+  (Python side unchanged).
 
 ### v1.0 - Final report assets and release
 
@@ -528,7 +632,12 @@ Never rewrite history or force-push.
 All recommendation quality numbers in later versions are measured on simulated listening
 logs. They show how well the model learns the simulator's rules, not real-world listening
 behaviour or real-world success. The dataset has no audio files and no real listening
-history: audio features are metadata proxies and the mobile player is simulated (no real
-audio playback). Item2vec embeddings over real listening sessions were not added. Demo
-users are synthetic and the local development backend uses plain HTTP with open CORS; use
-HTTPS and restricted origins before exposing it beyond local development.
+history: audio features are metadata proxies. The mobile app plays real previews, but
+they are only 30 seconds of each song, streamed from Apple's CDN and subject to strict
+title/artist matching (84.0% match rate on 100 sampled tracks), so some tracks are
+unavailable, full songs are never played, and `listen_events.duration_ms` records the
+preview length rather than the catalog song duration. Audio is not cached and requires
+network access; review Apple's terms before any public release. Item2vec embeddings over
+real listening sessions were not added. Demo users are synthetic and the local
+development backend uses plain HTTP with open CORS; use HTTPS and restricted origins
+before exposing it beyond local development.

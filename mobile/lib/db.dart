@@ -131,13 +131,11 @@ class AppSettings {
   const AppSettings({
     required this.favoriteGenres,
     required this.backendUrl,
-    required this.speedMultiplier,
     required this.userId,
   });
 
   final List<String> favoriteGenres;
   final String backendUrl;
-  final int speedMultiplier;
   final String userId;
 
   bool get onboarded => favoriteGenres.isNotEmpty;
@@ -147,7 +145,6 @@ class AppSettings {
     return AppSettings(
       favoriteGenres: const [],
       backendUrl: defaultBackendUrl(),
-      speedMultiplier: 1,
       userId: generateId('user'),
     );
   }
@@ -155,13 +152,11 @@ class AppSettings {
   AppSettings copyWith({
     List<String>? favoriteGenres,
     String? backendUrl,
-    int? speedMultiplier,
     String? userId,
   }) {
     return AppSettings(
       favoriteGenres: favoriteGenres ?? this.favoriteGenres,
       backendUrl: backendUrl ?? this.backendUrl,
-      speedMultiplier: speedMultiplier ?? this.speedMultiplier,
       userId: userId ?? this.userId,
     );
   }
@@ -293,7 +288,6 @@ class AppDatabase extends _$AppDatabase {
     return AppSettings(
       favoriteGenres: decoded.map((item) => item.toString()).toList(),
       backendUrl: row.backendUrl,
-      speedMultiplier: row.speedMultiplier,
       userId: row.userId,
     );
   }
@@ -305,7 +299,8 @@ class AppDatabase extends _$AppDatabase {
         id: const Value(1),
         favoriteGenres: jsonEncode(value.favoriteGenres),
         backendUrl: value.backendUrl,
-        speedMultiplier: Value(value.speedMultiplier),
+        // The legacy speed multiplier column stays in the schema but is unused.
+        speedMultiplier: const Value(1),
         userId: value.userId,
       ),
     );
@@ -463,8 +458,6 @@ class AppDatabase extends _$AppDatabase {
   /// Return the session id for a playback starting at [startedAt].
   ///
   /// Consecutive events with a start gap below 30 minutes share a session.
-  /// Comparing start timestamps keeps sessions correct under the demo speed
-  /// multiplier, where listened_ms exceeds real elapsed time.
   Future<String> sessionIdForStart(DateTime startedAt) async {
     final latest =
         await (select(listenEvents)
@@ -522,12 +515,6 @@ class SettingsController extends Notifier<AppSettings> {
   /// Update the backend URL used by the API client.
   Future<void> setBackendUrl(String url) async {
     state = state.copyWith(backendUrl: url);
-    await ref.read(databaseProvider).saveSettings(state);
-  }
-
-  /// Update the simulated playback speed multiplier.
-  Future<void> setSpeedMultiplier(int multiplier) async {
-    state = state.copyWith(speedMultiplier: multiplier);
     await ref.read(databaseProvider).saveSettings(state);
   }
 
