@@ -24,18 +24,48 @@ const AppSettings testSettings = AppSettings(
   userId: 'user-1',
 );
 
+class _RecordedRecommendCall {
+  const _RecordedRecommendCall({
+    required this.mode,
+    required this.seed,
+    required this.now,
+    required this.sessionId,
+    required this.events,
+    required this.genres,
+  });
+
+  final String mode;
+  final int? seed;
+  final DateTime now;
+  final String sessionId;
+  final List<ListenEvent> events;
+  final List<String> genres;
+}
+
 class _FakeRecommenderApi extends ApiClient {
-  _FakeRecommenderApi({this.response, this.error, this.getTrackError})
-    : super(baseUrl: 'http://fake');
+  _FakeRecommenderApi({
+    this.response,
+    this.generalResponse,
+    this.error,
+    this.getTrackError,
+  }) : super(baseUrl: 'http://fake');
 
   RecommendResponse? response;
+  RecommendResponse? generalResponse;
   ApiException? error;
   ApiException? getTrackError;
-  int recommendCalls = 0;
+  final List<_RecordedRecommendCall> calls = [];
   DateTime? lastNow;
   String? lastSessionId;
   List<ListenEvent>? lastEvents;
   List<String>? lastGenres;
+  String? lastMode;
+  int? lastSeed;
+
+  int get recommendCalls => calls.length;
+
+  List<_RecordedRecommendCall> callsFor(String mode) =>
+      calls.where((call) => call.mode == mode).toList();
 
   @override
   Future<RecommendResponse> recommend({
@@ -45,15 +75,30 @@ class _FakeRecommenderApi extends ApiClient {
     required List<String> favoriteGenres,
     int limit = 20,
     int? seed,
+    String mode = 'context',
   }) async {
-    recommendCalls++;
+    calls.add(
+      _RecordedRecommendCall(
+        mode: mode,
+        seed: seed,
+        now: now,
+        sessionId: sessionId,
+        events: events,
+        genres: favoriteGenres,
+      ),
+    );
     lastNow = now;
     lastSessionId = sessionId;
     lastEvents = events;
     lastGenres = favoriteGenres;
+    lastMode = mode;
+    lastSeed = seed;
     final failure = error;
     if (failure != null) {
       throw failure;
+    }
+    if (mode == 'general' && generalResponse != null) {
+      return generalResponse!;
     }
     return response ??
         const RecommendResponse(
@@ -184,6 +229,7 @@ void main() {
     expect(payload['session_id'], 'ses-1');
     expect(payload['favorite_genres'], ['pop', 'rock']);
     expect(payload['seed'], 42);
+    expect(payload['mode'], 'context');
     final events = payload['events'] as List<dynamic>;
     expect(events, hasLength(1));
     expect(events.single, {
@@ -207,6 +253,78 @@ void main() {
     );
     expect(withoutSeed.containsKey('seed'), isFalse);
     expect(withoutSeed['limit'], 20);
+    expect(withoutSeed['mode'], 'context');
+
+    final general = buildRecommendPayload(
+      now: now,
+      sessionId: 'ses-2',
+      events: const [],
+      favoriteGenres: const [],
+      mode: 'general',
+      seed: 7,
+    );
+    expect(general['mode'], 'general');
+    expect(general['seed'], 7);
+  });
+
+  test('computeRecommendSeed rotates with refresh, events and mode', () {
+    const event = ListenEvent(
+      eventId: 'ev-1',
+      userId: 'user-1',
+      trackId: 'track-1',
+      startedAt: '2026-12-17T08:20:00+03:00',
+      listenedMs: 5000,
+      durationMs: 100000,
+      completionRatio: 0.05,
+      action: 'skip',
+      source: 'search',
+      sessionId: 'ses-1',
+    );
+    final base = computeRecommendSeed(
+      refreshCount: 0,
+      events: const [],
+      mode: 'context',
+    );
+    final refreshed = computeRecommendSeed(
+      refreshCount: 1,
+      events: const [],
+      mode: 'context',
+    );
+    final general = computeRecommendSeed(
+      refreshCount: 0,
+      events: const [],
+      mode: 'general',
+    );
+    final withEvent = computeRecommendSeed(
+      refreshCount: 0,
+      events: const [event],
+      mode: 'context',
+    );
+    final withOtherEvent = computeRecommendSeed(
+      refreshCount: 0,
+      events: const [
+        ListenEvent(
+          eventId: 'ev-2',
+          userId: 'user-1',
+          trackId: 'track-1',
+          startedAt: '2026-12-17T08:20:00+03:00',
+          listenedMs: 5000,
+          durationMs: 100000,
+          completionRatio: 0.05,
+          action: 'skip',
+          source: 'search',
+          sessionId: 'ses-1',
+        ),
+      ],
+      mode: 'context',
+    );
+    expect(base, isNot(refreshed));
+    expect(base, isNot(general));
+    expect(base, isNot(withEvent));
+    expect(withEvent, isNot(withOtherEvent));
+    for (final seed in [base, refreshed, general, withEvent]) {
+      expect(seed, inInclusiveRange(1, maxRecommendSeed));
+    }
   });
 
   test(
@@ -382,7 +500,8 @@ void main() {
     expect(find.text('0.91'), findsOneWidget);
     expect(find.text('0.42'), findsOneWidget);
     expect(find.textContaining('Offline'), findsNothing);
-    expect(api.recommendCalls, 1);
+    expect(api.callsFor('context'), hasLength(1));
+    expect(api.callsFor('general'), hasLength(1));
     expect(api.lastNow, now);
     expect(api.lastGenres, ['pop']);
     expect(api.lastSessionId, isNotEmpty);
@@ -437,7 +556,9 @@ void main() {
     );
     expect(find.text('Cached Song'), findsOneWidget);
     expect(find.text('Explore'), findsOneWidget);
-    expect(api.recommendCalls, 1);
+    expect(api.callsFor('context'), hasLength(1));
+    expect(api.callsFor('general'), hasLength(1));
+    expect(find.text('General picks'), findsNothing);
 
     final cached = await db.getCachedRecommendations();
     expect(cached, hasLength(1));
@@ -492,9 +613,168 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(api.recommendCalls, greaterThanOrEqualTo(2));
+    expect(api.recommendCalls, greaterThanOrEqualTo(4));
+    final contextCalls = api.callsFor('context');
+    final generalCalls = api.callsFor('general');
+    expect(contextCalls.length, greaterThanOrEqualTo(2));
+    expect(generalCalls.length, greaterThanOrEqualTo(2));
+    expect(contextCalls.last.seed, isNotNull);
+    expect(contextCalls.last.seed, isNot(contextCalls.first.seed));
+    expect(generalCalls.last.seed, isNot(generalCalls.first.seed));
     expect(find.text('Refreshed Track'), findsOneWidget);
     expect(find.text('First Track'), findsNothing);
+
+    await disposeApp(tester, db, container);
+  });
+
+  testWidgets('home shows a deduplicated general picks section', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final api = _FakeRecommenderApi(
+      response: const RecommendResponse(
+        modelVersion: 'v0.6',
+        recommendations: [
+          Recommendation(
+            trackId: 'track-1',
+            trackName: 'Context Song',
+            trackArtist: 'Artist One',
+            playlistGenre: 'pop',
+            score: 0.91,
+            explore: false,
+          ),
+        ],
+      ),
+      generalResponse: const RecommendResponse(
+        modelVersion: 'v0.6',
+        recommendations: [
+          Recommendation(
+            trackId: 'track-1',
+            trackName: 'Context Song',
+            trackArtist: 'Artist One',
+            playlistGenre: 'pop',
+            score: 0.91,
+            explore: false,
+          ),
+          Recommendation(
+            trackId: 'track-3',
+            trackName: 'General Song',
+            trackArtist: 'Artist Three',
+            playlistGenre: 'rock',
+            score: 0.73,
+            explore: false,
+          ),
+        ],
+      ),
+    );
+    final container = await pumpApp(
+      tester,
+      db: db,
+      api: api,
+      clock: () => DateTime(2026, 12, 17, 8, 30),
+    );
+
+    expect(find.text('General picks'), findsOneWidget);
+    expect(
+      find.text('Taste picks not tied to the time of day.'),
+      findsOneWidget,
+    );
+    expect(find.text('General Song'), findsOneWidget);
+    expect(find.text('Context Song'), findsOneWidget);
+
+    final generalCalls = api.callsFor('general');
+    expect(generalCalls, hasLength(1));
+    expect(generalCalls.single.seed, isNotNull);
+    expect(generalCalls.single.seed, inInclusiveRange(1, maxRecommendSeed));
+    expect(generalCalls.single.seed, isNot(api.callsFor('context').single.seed));
+
+    await disposeApp(tester, db, container);
+  });
+
+  testWidgets('refresh rotates both context and general recommendations', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final api = _FakeRecommenderApi(
+      response: const RecommendResponse(
+        modelVersion: 'v0.6',
+        recommendations: [
+          Recommendation(
+            trackId: 'context-1',
+            trackName: 'Context First',
+            trackArtist: 'Artist',
+            playlistGenre: 'pop',
+            score: 0.9,
+            explore: false,
+          ),
+        ],
+      ),
+      generalResponse: const RecommendResponse(
+        modelVersion: 'v0.6',
+        recommendations: [
+          Recommendation(
+            trackId: 'general-1',
+            trackName: 'General First',
+            trackArtist: 'Artist',
+            playlistGenre: 'rock',
+            score: 0.7,
+            explore: false,
+          ),
+        ],
+      ),
+    );
+    final container = await pumpApp(
+      tester,
+      db: db,
+      api: api,
+      clock: () => DateTime(2026, 12, 17, 14, 0),
+    );
+    expect(find.text('Context First'), findsOneWidget);
+    expect(find.text('General First'), findsOneWidget);
+
+    api.response = const RecommendResponse(
+      modelVersion: 'v0.6',
+      recommendations: [
+        Recommendation(
+          trackId: 'context-2',
+          trackName: 'Context Second',
+          trackArtist: 'Artist',
+          playlistGenre: 'pop',
+          score: 0.85,
+          explore: false,
+        ),
+      ],
+    );
+    api.generalResponse = const RecommendResponse(
+      modelVersion: 'v0.6',
+      recommendations: [
+        Recommendation(
+          trackId: 'general-2',
+          trackName: 'General Second',
+          trackArtist: 'Artist',
+          playlistGenre: 'edm',
+          score: 0.65,
+          explore: false,
+        ),
+      ],
+    );
+    await tester.fling(
+      find.text('Recommended for you now'),
+      const Offset(0, 300),
+      1000,
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Context Second'), findsOneWidget);
+    expect(find.text('Context First'), findsNothing);
+    expect(find.text('General Second'), findsOneWidget);
+    expect(find.text('General First'), findsNothing);
+    final contextCalls = api.callsFor('context');
+    final generalCalls = api.callsFor('general');
+    expect(contextCalls.length, greaterThanOrEqualTo(2));
+    expect(generalCalls.length, greaterThanOrEqualTo(2));
+    expect(contextCalls.first.seed, isNot(contextCalls.last.seed));
+    expect(generalCalls.first.seed, isNot(generalCalls.last.seed));
 
     await disposeApp(tester, db, container);
   });

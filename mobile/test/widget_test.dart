@@ -53,6 +53,7 @@ class _FakeApiClient extends ApiClient {
     required List<String> favoriteGenres,
     int limit = 20,
     int? seed,
+    String mode = 'context',
   }) async {
     return const RecommendResponse(
       modelVersion: 'v0.6',

@@ -47,6 +47,9 @@ EXPLORATION_SHARE = 0.15
 EXPLORATION_MIN_LIMIT = 5
 EXPLORATION_MIN_SLOTS = 1
 EXPLORATION_TOP_GENRES = 3
+VARIATION_POOL_FACTOR = 3
+VARIATION_TEMPERATURE = 0.35
+RECOMMEND_MODES = ("context", "general")
 SESSION_ADAPTATION_WINDOW = 5
 SESSION_NEGATIVE_THRESHOLD = 3
 SESSION_COMPLETED_WINDOW = 5
@@ -1191,6 +1194,110 @@ def apply_exploration(
     return result[:limit]
 
 
+def weighted_sample_rows(
+    rows: list[int],
+    scores: np.ndarray,
+    count: int,
+    rng: np.random.Generator,
+    temperature: float = VARIATION_TEMPERATURE,
+) -> list[int]:
+    """Sample distinct rows, favoring higher scores with softmax weights."""
+    if count <= 0 or not rows:
+        return []
+    score_array = np.asarray(scores, dtype=np.float64)
+    low = float(score_array.min())
+    high = float(score_array.max())
+    if high - low > 1e-12:
+        normalized = (score_array - low) / (high - low)
+    else:
+        normalized = np.zeros(len(score_array), dtype=np.float64)
+    weights = np.exp(normalized / max(float(temperature), 1e-6))
+    take = min(count, len(rows))
+    picked = rng.choice(
+        len(rows), size=take, replace=False, p=weights / weights.sum()
+    )
+    return [int(rows[int(index)]) for index in picked]
+
+
+def apply_variation(
+    rows: list[int],
+    scores: list[float] | np.ndarray,
+    limit: int,
+    seed: int | None,
+    pool_factor: int = VARIATION_POOL_FACTOR,
+) -> tuple[list[int], list[float]]:
+    """Pick a seed-specific slice from the strongest candidates.
+
+    Without a seed the deterministic top-`limit` list is returned so offline
+    evaluation stays reproducible.
+    """
+    ranked_rows = [int(row) for row in rows]
+    ranked_scores = [float(score) for score in scores]
+    if limit <= 0 or not ranked_rows:
+        return [], []
+    if seed is None:
+        return ranked_rows[:limit], ranked_scores[:limit]
+    rng = np.random.default_rng(seed)
+    pool_size = min(len(ranked_rows), max(limit * pool_factor, limit))
+    pool_rows = ranked_rows[:pool_size]
+    pool_scores = np.asarray(ranked_scores[:pool_size], dtype=np.float64)
+    chosen = weighted_sample_rows(pool_rows, pool_scores, limit, rng)
+    score_by_row = dict(zip(pool_rows, pool_scores))
+    return chosen, [float(score_by_row[row]) for row in chosen]
+
+
+def vary_cold_start(
+    items: list[tuple[int, float, bool]],
+    limit: int,
+    seed: int | None,
+) -> list[tuple[int, float, bool]]:
+    """Re-sample cold-start rows while keeping exploration slots and genres."""
+    if seed is None or limit <= 0:
+        return items[:limit]
+    rng = np.random.default_rng(seed)
+    base = [(row, score) for row, score, explore in items if not explore]
+    explore = [(row, score) for row, score, explore in items if explore]
+    slots = exploration_slots(limit)
+    explore_take = min(slots, len(explore))
+    base_take = max(limit - explore_take, 0)
+    base_rows = weighted_sample_rows(
+        [row for row, _ in base],
+        np.asarray([score for _, score in base], dtype=np.float64),
+        base_take,
+        rng,
+    )
+    explore_rows = weighted_sample_rows(
+        [row for row, _ in explore],
+        np.asarray([score for _, score in explore], dtype=np.float64),
+        explore_take,
+        rng,
+    )
+    base_scores = dict(base)
+    explore_scores = dict(explore)
+    return [
+        *((row, base_scores[row], False) for row in base_rows),
+        *((row, explore_scores[row], True) for row in explore_rows),
+    ]
+
+
+def varied_cold_start_recommendations(
+    tracks: pd.DataFrame,
+    favorite_genres: list[str] | None,
+    limit: int,
+    seed: int | None,
+) -> list[tuple[int, float, bool]]:
+    """Cold-start list that rotates per seed and keeps exploration slots."""
+    if seed is None:
+        return cold_start_recommendations(tracks, favorite_genres, limit, seed)
+    pool = cold_start_recommendations(
+        tracks,
+        favorite_genres,
+        max(limit * VARIATION_POOL_FACTOR, limit),
+        seed,
+    )
+    return vary_cold_start(pool, limit, seed)
+
+
 def cold_start_recommendations(
     tracks: pd.DataFrame,
     favorite_genres: list[str] | None = None,
@@ -1292,25 +1399,70 @@ def recommend(
     session_id: str | None = None,
     favorite_genres: list[str] | None = None,
     seed: int | None = None,
+    mode: str = "context",
 ) -> list[dict]:
-    """Full recommender pipeline including cold start and extra layers."""
+    """Full recommender pipeline including cold start and extra layers.
+
+    `mode="context"` ranks candidates for the current time bucket with the
+    context-aware ranker, while `mode="general"` ranks by overall taste
+    similarity. A non-null `seed` rotates the result among the strongest
+    candidates and the exploration slots.
+    """
     if limit <= 0:
         return []
+    if mode not in RECOMMEND_MODES:
+        raise ValueError(f"Unknown recommendation mode: {mode}")
     now = pd.Timestamp(now)
     history = history_before(events, now)
 
     if len(history) < COLD_START_MIN_EVENTS:
-        rows = cold_start_recommendations(tracks, favorite_genres, limit, seed)
-    else:
-        selected, features = build_ranker_matrix(
-            history, tracks, vectors, track_index, now, session_id=session_id
+        rows = varied_cold_start_recommendations(
+            tracks, favorite_genres, limit, seed
         )
-        if not selected:
-            rows = cold_start_recommendations(tracks, favorite_genres, limit, seed)
+    else:
+        ranked_rows: list[int] = []
+        ranked_scores: list[float] | np.ndarray = []
+        if mode == "general":
+            ranked = recommend_taste_only(
+                history,
+                tracks,
+                vectors,
+                track_index,
+                now,
+                bucket=None,
+                limit=max(limit * VARIATION_POOL_FACTOR, limit),
+            )
+            general_pairs = [
+                (track_index[str(track_id)], float(score))
+                for track_id, score in ranked
+                if str(track_id) in track_index
+            ]
+            ranked_rows = [row for row, _ in general_pairs]
+            ranked_scores = [score for _, score in general_pairs]
         else:
-            probabilities = predict_scores(artifact, features, "model")
-            ranked_rows, ranked_scores = apply_session_adaptation(
-                selected, probabilities, history, vectors, track_index, session_id
+            selected, features = build_ranker_matrix(
+                history, tracks, vectors, track_index, now, session_id=session_id
+            )
+            if selected:
+                probabilities = predict_scores(artifact, features, "model")
+                ranked_rows, ranked_scores = apply_session_adaptation(
+                    selected,
+                    probabilities,
+                    history,
+                    vectors,
+                    track_index,
+                    session_id,
+                )
+        if not ranked_rows:
+            rows = varied_cold_start_recommendations(
+                tracks, favorite_genres, limit, seed
+            )
+        else:
+            varied_rows, varied_scores = apply_variation(
+                ranked_rows,
+                ranked_scores,
+                limit,
+                seed,
             )
             top_genres = user_top_genres(history, tracks, now)
             excluded = {
@@ -1319,8 +1471,8 @@ def recommend(
                 if track_id in track_index
             }
             rows = apply_exploration(
-                ranked_rows,
-                ranked_scores,
+                varied_rows,
+                varied_scores,
                 tracks,
                 top_genres,
                 limit,

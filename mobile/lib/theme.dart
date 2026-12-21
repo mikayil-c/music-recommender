@@ -27,6 +27,26 @@ abstract final class AppPalette {
     begin: Alignment.topCenter,
     end: Alignment.bottomCenter,
   );
+
+  /// Cover gradients cycled by recommendation artwork placeholders.
+  static const List<LinearGradient> artGradients = [
+    brandGradient,
+    LinearGradient(
+      colors: [Color(0xFF38BDF8), Color(0xFF6366F1)],
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+    ),
+    LinearGradient(
+      colors: [Color(0xFFF97316), Color(0xFFEC4899)],
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+    ),
+    LinearGradient(
+      colors: [Color(0xFF14B8A6), Color(0xFF3B82F6)],
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+    ),
+  ];
 }
 
 /// Builds the app-wide dark Material 3 theme.

@@ -112,6 +112,8 @@ class RecommendResponse {
 }
 
 /// Build the JSON body sent to `POST /recommend`.
+///
+/// [mode] is `context` for time-bucket ranking or `general` for overall taste.
 Map<String, dynamic> buildRecommendPayload({
   required DateTime now,
   required String sessionId,
@@ -119,6 +121,7 @@ Map<String, dynamic> buildRecommendPayload({
   required List<String> favoriteGenres,
   int limit = 20,
   int? seed,
+  String mode = 'context',
 }) {
   return {
     'now': localIso8601(now),
@@ -142,6 +145,7 @@ Map<String, dynamic> buildRecommendPayload({
         .toList(),
     'favorite_genres': favoriteGenres,
     'seed': ?seed,
+    'mode': mode,
   };
 }
 
@@ -206,7 +210,10 @@ class ApiClient {
     }
   }
 
-  /// Request context-aware recommendations from the stateless backend.
+  /// Request recommendations from the stateless backend.
+  ///
+  /// [mode] selects time-bucket (`context`) or overall-taste (`general`)
+  /// ranking. Pass a fresh [seed] to rotate the returned list.
   Future<RecommendResponse> recommend({
     required DateTime now,
     required String sessionId,
@@ -214,6 +221,7 @@ class ApiClient {
     required List<String> favoriteGenres,
     int limit = 20,
     int? seed,
+    String mode = 'context',
   }) async {
     try {
       final response = await _dio.post<Map<String, dynamic>>(
@@ -225,6 +233,7 @@ class ApiClient {
           favoriteGenres: favoriteGenres,
           limit: limit,
           seed: seed,
+          mode: mode,
         ),
       );
       return RecommendResponse.fromJson(response.data!);
