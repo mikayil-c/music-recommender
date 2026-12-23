@@ -114,6 +114,9 @@ class ExternalSearchService {
           ? rawDuration.round()
           : 30000;
       final artwork = (result['artworkUrl100'] ?? '').toString().trim();
+      final primaryGenre = (result['primaryGenreName'] ?? '')
+          .toString()
+          .trim();
       tracks.add(
         Track(
           trackId: 'itunes:${rawId.isEmpty ? previewUrl : rawId}',
@@ -124,6 +127,7 @@ class ExternalSearchService {
           isExternal: true,
           previewUrl: previewUrl,
           artworkUrl100: artwork.isEmpty ? null : artwork,
+          primaryGenre: primaryGenre.isEmpty ? null : primaryGenre,
         ),
       );
       if (tracks.length >= externalSearchLimit) {

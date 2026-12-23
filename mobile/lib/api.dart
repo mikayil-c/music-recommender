@@ -16,6 +16,7 @@ class Track {
     this.isExternal = false,
     this.previewUrl,
     this.artworkUrl100,
+    this.primaryGenre,
   });
 
   factory Track.fromJson(Map<String, dynamic> json) {
@@ -49,6 +50,12 @@ class Track {
 
   /// Cover artwork URL returned by the external search provider.
   final String? artworkUrl100;
+
+  /// Provider genre name (iTunes `primaryGenreName`), or null when unknown.
+  ///
+  /// This is never set to the provider name itself; Deezer results leave it
+  /// null.
+  final String? primaryGenre;
 }
 
 /// One recommended track returned by `POST /recommend`.
@@ -126,6 +133,34 @@ class RecommendResponse {
   final List<Recommendation> recommendations;
 }
 
+/// Response body of `POST /similar/external`.
+class SimilarExternalResponse {
+  const SimilarExternalResponse({
+    required this.modelVersion,
+    required this.mode,
+    required this.recommendations,
+  });
+
+  factory SimilarExternalResponse.fromJson(Map<String, dynamic> json) {
+    final rows = json['recommendations'] as List<dynamic>? ?? const [];
+    return SimilarExternalResponse(
+      modelVersion: json['model_version'].toString(),
+      mode: json['mode'].toString(),
+      recommendations: rows
+          .map((row) => Recommendation.fromJson(row as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+
+  final String modelVersion;
+
+  /// `audio` for the normal preview-vector path, `genre_only` for fallback.
+  final String mode;
+  final List<Recommendation> recommendations;
+
+  bool get isGenreOnly => mode == 'genre_only';
+}
+
 /// Build the JSON body sent to `POST /recommend`.
 ///
 /// [mode] is `context` for time-bucket ranking or `general` for overall taste.
@@ -161,6 +196,39 @@ Map<String, dynamic> buildRecommendPayload({
     'favorite_genres': favoriteGenres,
     'seed': ?seed,
     'mode': mode,
+  };
+}
+
+/// Build the JSON body sent to `POST /similar/external`.
+///
+/// Extends the recommend payload with the external seed metadata.
+Map<String, dynamic> buildSimilarExternalPayload({
+  required String title,
+  required String artist,
+  String? primaryGenre,
+  String? previewUrl,
+  required DateTime now,
+  required String sessionId,
+  required List<ListenEvent> events,
+  required List<String> favoriteGenres,
+  int limit = 20,
+  int? seed,
+  String mode = 'context',
+}) {
+  return {
+    ...buildRecommendPayload(
+      now: now,
+      sessionId: sessionId,
+      events: events,
+      favoriteGenres: favoriteGenres,
+      limit: limit,
+      seed: seed,
+      mode: mode,
+    ),
+    'title': title,
+    'artist': artist,
+    'primary_genre': primaryGenre,
+    'preview_url': previewUrl ?? '',
   };
 }
 
@@ -252,6 +320,48 @@ class ApiClient {
         ),
       );
       return RecommendResponse.fromJson(response.data!);
+    } on DioException catch (error) {
+      throw ApiException(_describe(error));
+    } on ApiException {
+      rethrow;
+    } catch (_) {
+      throw const ApiException('Backend returned an invalid response');
+    }
+  }
+
+  /// Find catalog tracks similar to one external preview.
+  Future<SimilarExternalResponse> similarExternal({
+    required String title,
+    required String artist,
+    String? primaryGenre,
+    String? previewUrl,
+    required DateTime now,
+    required String sessionId,
+    required List<ListenEvent> events,
+    required List<String> favoriteGenres,
+    int limit = 20,
+    int? seed,
+    String mode = 'context',
+  }) async {
+    try {
+      final response = await _dio.post<Map<String, dynamic>>(
+        '/similar/external',
+        data: buildSimilarExternalPayload(
+          title: title,
+          artist: artist,
+          primaryGenre: primaryGenre,
+          previewUrl: previewUrl,
+          now: now,
+          sessionId: sessionId,
+          events: events,
+          favoriteGenres: favoriteGenres,
+          limit: limit,
+          seed: seed,
+          mode: mode,
+        ),
+        options: Options(receiveTimeout: const Duration(seconds: 35)),
+      );
+      return SimilarExternalResponse.fromJson(response.data!);
     } on DioException catch (error) {
       throw ApiException(_describe(error));
     } on ApiException {

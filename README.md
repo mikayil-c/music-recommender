@@ -74,12 +74,12 @@ flowchart LR
     Player -->|"streams 30-second preview"| Apple
 
     subgraph Server["Stateless FastAPI backend (backend/main.py)"]
-        API["GET /health, /tracks/search, /tracks/:id, /tracks/:id/similar; POST /recommend"]
+        API["GET /health, /tracks/search, /tracks/:id, /tracks/:id/similar; POST /recommend, /similar/external"]
         Rec["ml/recommender.py: taste profiles, LightGBM ranker, session adaptation, exploration, cold start"]
         API --> Rec
     end
 
-    Data[("Read-only artifacts: tracks.parquet, track_vectors.npy, track_index.json, ranker.joblib")]
+    Data[("Read-only artifacts: tracks.parquet, track_vectors.npy, track_index.json, ranker.joblib, scaler.joblib")]
 
     Screens -->|"POST /recommend with transient payload"| API
     API -->|"recommendations; events discarded"| Screens
@@ -105,9 +105,16 @@ fails to load, the app requests that track by id from
 `GET https://api.deezer.com/track/{id}` for a fresh preview URL and retries once; if that
 still fails, playback shows an error. No user id, listening history, liked tracks or
 settings are sent to Apple or Deezer. Preview URLs stay in memory for the app session and
-audio is streamed from the provider's CDN — nothing is downloaded to or stored on the
-device. The local development server uses plain HTTP and open CORS — put it behind HTTPS
-and restrict origins before exposing it outside local development.
+audio is streamed from the provider's CDN - nothing is downloaded to or stored on the
+device. The "More like this" flow for external tracks is the one extra case that sends
+the seed track's **preview URL** and metadata (`title`, `artist`, optional
+`primary_genre`) together with the normal recommendation context (`now`, `session_id`,
+last 500 events, `favorite_genres`) to the stateless backend at `POST /similar/external`.
+The backend downloads the preview audio into memory only, forwards the bytes to
+ReccoBeats for analysis, and drops the audio and features at the end of the request; it
+never stores audio and never logs preview URLs or audio bytes. The local development
+server uses plain HTTP and open CORS - put it behind HTTPS and restrict origins before
+exposing it outside local development.
 
 ## Design decisions
 
@@ -200,14 +207,15 @@ the first three simulated users.
 uvicorn backend.main:app --reload
 ```
 
-Loads `data/tracks.parquet`, `data/track_vectors.npy`, `data/track_index.json` and
-`data/ranker.joblib` read-only at startup. Endpoints:
+Loads `data/tracks.parquet`, `data/track_vectors.npy`, `data/track_index.json`,
+`data/ranker.joblib` and `data/scaler.joblib` read-only at startup. Endpoints:
 
 - `GET /health` -> `{"status": "ok", "model_version": "v1.0"}`
 - `GET /tracks/search?q=&limit=20` -> case-insensitive substring match on track name or artist, ordered by popularity
 - `GET /tracks/{track_id}` -> track metadata
 - `GET /tracks/{track_id}/similar?limit=10` -> cosine nearest tracks
 - `POST /recommend` -> stateless recommendations from the request's `now`, `session_id`, last up to 500 events, `favorite_genres`, `limit` and optional `seed`; responds with `model_version` and `{track_id, track_name, track_artist, playlist_genre, score, explore}` items
+- `POST /similar/external` -> stateless catalog recommendations similar to one external preview (`title`, `artist`, optional `primary_genre`, `preview_url` plus the normal recommendation context); responds with `model_version`, `mode` (`audio` or `genre_only`) and up to 20 catalog recommendations
 
 CORS is enabled for local development, requests are validated with pydantic (bad input returns
 422), and interactive docs are at `http://127.0.0.1:8000/docs`. The server never stores or
@@ -325,6 +333,59 @@ Audio is Android-only and is not cached for offline playback. The iTunes Search 
 previews are provided under Apple's terms; review Apple's terms of service before any
 public release or distribution of the app.
 
+### Similar external tracks (v1.4)
+
+On Now Playing, an external track shows a **More like this** button. Tapping it calls the
+stateless `POST /similar/external` endpoint with the external seed's `title`, `artist`,
+optional `primary_genre` (iTunes `primaryGenreName` mapped to the six catalog genres;
+unknown or Deezer tracks send none) and `preview_url`, plus the same user/context fields
+as `/recommend`. The button is disabled with a spinner while the request runs, duplicate
+result track ids are removed, errors show a Retry action, and tapping a result plays that
+normal catalog track through the usual preview/event flow. The external seed itself
+still writes no listening event and is never added to likes or history.
+
+How the backend ranks matches (`backend/external_similar.py` + `ml/recommender.py`):
+
+- **Feature subset and why.** Energy, acousticness, loudness and instrumentalness are
+  treated as reliable preview features (weight `1.0`); danceability and valence are medium
+  features (weight `0.5`). Tempo, liveness and speechiness are excluded because the v1.3
+  probe showed weaker preview-vs-catalog agreement (e.g. tempo Pearson r 0.16,
+  speechiness 0.47) and 30-second clips make them noisy.
+- **Similarity.** The preview features are transformed exactly like `ml/preprocess.py`
+  (bounded/skew compression and the saved `data/scaler.joblib`), multiplied by
+  `sqrt(weight)` and L2-normalized. The top 200 catalog candidates come from weighted
+  cosine similarity over the same six sub-vector columns, plus a soft `+0.10` boost when
+  the candidate's `playlist_genre` matches the mapped external genre. Genre is never a
+  hard filter. The existing context-aware ranker then re-ranks those candidates for the
+  user/context and returns up to 20 catalog-only tracks with `mode: "audio"`.
+- **`genre_only` fallback.** If preview download or ReccoBeats analysis fails or times
+  out (or ReccoBeats still returns 429 after one honor-`Retry-After` retry capped at 5 s),
+  and a mapped genre exists, the backend instead takes catalog tracks of that genre
+  ordered by popularity (top 200), applies the same context ranker, and returns
+  `mode: "genre_only"`. The app shows **"Approximate result (genre only)"** under the
+  results. If there is no audio vector and no mapped genre, the endpoint returns a clear
+  `422` error instead of a 500.
+- **SSRF-safe preview download.** `preview_url` must be HTTPS on the default port with
+  no userinfo (`https://good.host@evil.com` is rejected), the host must be exactly
+  `audio-ssl.itunes.apple.com` or match the Deezer preview pattern
+  `^cdn[a-z0-9-]*-preview[a-z0-9-]*\.dzcdn\.net$` (live hosts observed in v1.3/v1.4 were
+  `audio-ssl.itunes.apple.com` and `cdnt-preview.dzcdn.net`), redirects are rejected, the
+  request times out after 8 s, the body is capped at 3 MB, and `Content-Type` must start
+  with `audio/`. Invalid URLs or responses return `422` before any analysis.
+- **Privacy and storage.** Preview URLs and user context go to the backend only for that
+  request. Audio is downloaded into memory (never written to disk by the backend), sent
+  to ReccoBeats as multipart `audioFile`, and discarded when the request ends. The backend
+  never logs preview URLs or audio bytes, and no server-side events or profile changes are
+  written. The app sends no new data to Apple/Deezer for this flow beyond the preview
+  playback that already streams the seed preview.
+- **Validation.** `experiments/similar_validate.py` samples 100 catalog tracks (seed 42)
+  that strict-match on Deezer, analyzes their previews, and compares true-vector vs
+  preview-vector top 20 across V1-V4 on two halves; results are in
+  `reports/similar_validate_v1.4.md`. Audio-only variants have low overlap with the true
+  vector top 20 (about 2-3%), while V4's soft genre boost raises same-genre share to
+  about 99% and overlap to about 7% overall (selected on the first half and confirmed on
+  the other 50; small-sample caveat in the report).
+
 What is in v0.7:
 
 - Onboarding picks favorite genres and stores them locally.
@@ -424,7 +485,9 @@ ml/simulator.py     synthetic users and listening histories
 ml/recommender.py   taste candidates, ranker, extra layers and cold-start scan fix (v0.9)
 ml/evaluate.py      time split, metrics, ablation and final report plots (v1.0)
 backend/main.py     stateless FastAPI app and input validation (v1.0)
+backend/external_similar.py  safe preview download + ReccoBeats analysis (v1.4)
 mobile/             Flutter app (v1.0)
+experiments/        v1.3/v1.4 probe and similarity validation scripts
 tests.py            pytest suite
 reports/            committed metrics and plots
 ```
@@ -441,6 +504,19 @@ git checkout -b restore-v0.1 v0.1   # continue working from it
 Never rewrite history or force-push.
 
 ## Version notes
+
+### v1.4 - Similar songs for external tracks
+
+- Added stateless `POST /similar/external` (`backend/external_similar.py`,
+  `ml/recommender.py`) with strict validation, SSRF-hardened in-memory preview download,
+  8 s ReccoBeats analysis with one 429 retry, weighted six-feature cosine + soft `+0.10`
+  mapped-genre boost, top-200 candidates re-ranked by the existing context ranker, and
+  `audio`/`genre_only` response modes.
+- Now Playing shows "More like this" for external tracks with loading, deduplicated
+  results, error/Retry, the "Approximate result (genre only)" hint, and result rows that
+  play as normal catalog tracks; external seeds still write no events.
+- Validation experiment and report in `experiments/similar_validate.py` and
+  `reports/similar_validate_v1.4.md`; backend no-network tests and Flutter tests added.
 
 ### v1.1 - Real audio previews
 

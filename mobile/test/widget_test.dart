@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -25,6 +27,51 @@ class _FakeApiClient extends ApiClient {
   _FakeApiClient(this.catalog) : super(baseUrl: 'http://fake');
 
   final List<Track> catalog;
+  SimilarExternalResponse? similarResponse;
+  ApiException? similarError;
+  Completer<SimilarExternalResponse>? similarCompleter;
+  int similarCalls = 0;
+  Map<String, dynamic>? lastSimilarPayload;
+
+  @override
+  Future<SimilarExternalResponse> similarExternal({
+    required String title,
+    required String artist,
+    String? primaryGenre,
+    String? previewUrl,
+    required DateTime now,
+    required String sessionId,
+    required List<ListenEvent> events,
+    required List<String> favoriteGenres,
+    int limit = 20,
+    int? seed,
+    String mode = 'context',
+  }) async {
+    similarCalls++;
+    lastSimilarPayload = {
+      'title': title,
+      'artist': artist,
+      'primary_genre': primaryGenre,
+      'preview_url': previewUrl,
+      'session_id': sessionId,
+      'favorite_genres': favoriteGenres,
+      'mode': mode,
+    };
+    final completer = similarCompleter;
+    if (completer != null) {
+      return completer.future;
+    }
+    final failure = similarError;
+    if (failure != null) {
+      throw failure;
+    }
+    return similarResponse ??
+        const SimilarExternalResponse(
+          modelVersion: 'v1.0',
+          mode: 'audio',
+          recommendations: <Recommendation>[],
+        );
+  }
 
   @override
   Future<List<Track>> searchTracks(String query, {int limit = 20}) async {
@@ -78,12 +125,19 @@ Future<ProviderContainer> pumpMusicApp(
   FakeAudioBackend? backend,
   FakePreviewResolver? resolver,
   FakeExternalSearchService? externalSearch,
+  SimilarExternalResponse? similarResponse,
+  ApiException? similarError,
+  Completer<SimilarExternalResponse>? similarCompleter,
 }) async {
+  final api = _FakeApiClient(catalog)
+    ..similarResponse = similarResponse
+    ..similarError = similarError
+    ..similarCompleter = similarCompleter;
   final container = ProviderContainer(
     overrides: [
       databaseProvider.overrideWithValue(db),
       initialSettingsProvider.overrideWithValue(settings),
-      apiClientProvider.overrideWithValue(_FakeApiClient(catalog)),
+      apiClientProvider.overrideWithValue(api),
       audioBackendProvider.overrideWithValue(backend ?? FakeAudioBackend()),
       previewResolverProvider.overrideWithValue(
         resolver ?? FakePreviewResolver(),
@@ -162,6 +216,7 @@ void main() {
     expect(find.text('Now Playing'), findsOneWidget);
     expect(find.text('Test Song'), findsWidgets);
     expect(find.text('30-second preview'), findsOneWidget);
+    expect(find.text('More like this'), findsNothing);
     expect(container.read(playerProvider).status, PlaybackStatus.playing);
     expect(container.read(playerProvider).durationMs, 30000);
     expect(resolver.requestedTrackIds, ['track-1']);
@@ -212,6 +267,7 @@ void main() {
             isExternal: true,
             previewUrl: 'https://audio.example/askin.m4a',
             artworkUrl100: 'https://art.example/askin.jpg',
+            primaryGenre: 'Rock',
           ),
         ],
       );
@@ -245,6 +301,7 @@ void main() {
         find.textContaining('not used for recommendations'),
         findsOneWidget,
       );
+      expect(find.text('More like this'), findsOneWidget);
       expect(find.text('Like'), findsNothing);
       expect(find.text('Skip'), findsNothing);
       expect(find.text('Dislike'), findsNothing);
@@ -551,6 +608,211 @@ void main() {
     expect(await db.select(db.likedTracks).get(), isEmpty);
     expect(await db.select(db.settings).get(), isEmpty);
     expect(container.read(settingsProvider).onboarded, isFalse);
+
+    await tester.pumpWidget(const SizedBox());
+    container.dispose();
+    await backend.dispose();
+    await db.close();
+  });
+
+  testWidgets(
+    'more like this shows loading, deduplicates results and plays a catalog track',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final backend = FakeAudioBackend();
+      final resolver = FakePreviewResolver();
+      const similarTrack = Track(
+        trackId: 'track-2',
+        trackName: 'Similar Song',
+        trackArtist: 'Artist Two',
+        playlistGenre: 'rock',
+        durationMs: 120000,
+      );
+      final externalSearch = FakeExternalSearchService(
+        results: const [
+          Track(
+            trackId: 'itunes:5',
+            trackName: 'External Song',
+            trackArtist: 'External Artist',
+            playlistGenre: 'iTunes',
+            durationMs: 200000,
+            isExternal: true,
+            previewUrl: 'https://audio.example/external.m4a',
+            primaryGenre: 'Rock',
+          ),
+        ],
+      );
+      final completer = Completer<SimilarExternalResponse>();
+      final container = await pumpMusicApp(
+        tester,
+        db: db,
+        settings: onboardedSettings,
+        catalog: [sampleTrack, similarTrack],
+        backend: backend,
+        resolver: resolver,
+        externalSearch: externalSearch,
+        similarCompleter: completer,
+      );
+      final api = container.read(apiClientProvider) as _FakeApiClient;
+
+      await tester.tap(find.text('Search'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'External');
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('External Song'));
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('More like this'));
+      await tester.tap(find.text('More like this'));
+      await tester.pump();
+
+      expect(api.similarCalls, 1);
+      expect(api.lastSimilarPayload?['title'], 'External Song');
+      expect(api.lastSimilarPayload?['artist'], 'External Artist');
+      expect(api.lastSimilarPayload?['primary_genre'], 'Rock');
+      expect(
+        api.lastSimilarPayload?['preview_url'],
+        'https://audio.example/external.m4a',
+      );
+      final loadingButton = tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, 'More like this'),
+      );
+      expect(loadingButton.onPressed, isNull);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      await tester.tap(find.text('More like this'), warnIfMissed: false);
+      await tester.pump();
+      expect(api.similarCalls, 1);
+
+      completer.complete(
+        const SimilarExternalResponse(
+          modelVersion: 'v1.0',
+          mode: 'audio',
+          recommendations: [
+            Recommendation(
+              trackId: 'track-2',
+              trackName: 'Similar Song',
+              trackArtist: 'Artist Two',
+              playlistGenre: 'rock',
+              score: 0.9,
+              explore: false,
+            ),
+            Recommendation(
+              trackId: 'track-2',
+              trackName: 'Similar Song',
+              trackArtist: 'Artist Two',
+              playlistGenre: 'rock',
+              score: 0.8,
+              explore: false,
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Similar Song'), findsOneWidget);
+      expect(find.text('Approximate result (genre only)'), findsNothing);
+      expect(await db.getListenEvents(), isEmpty);
+
+      await tester.ensureVisible(find.text('Similar Song'));
+      await tester.tap(find.text('Similar Song'));
+      await tester.pumpAndSettle();
+
+      final state = container.read(playerProvider);
+      expect(state.track?.trackId, 'track-2');
+      expect(state.track?.isExternal, isFalse);
+      expect(state.status, PlaybackStatus.playing);
+      expect(resolver.requestedTrackIds, ['track-2']);
+      backend.emitPosition(const Duration(milliseconds: 3000));
+      await tester.pump();
+      await tester.ensureVisible(find.text('Skip'));
+      await tester.tap(find.text('Skip'));
+      await tester.pumpAndSettle();
+
+      final events = await db.getListenEvents();
+      expect(events, hasLength(1));
+      expect(events.single.trackId, 'track-2');
+      expect(events.single.action, 'skip');
+      expect(events.single.source, 'recommendation');
+      expect(events.single.listenedMs, 3000);
+
+      await tester.pumpWidget(const SizedBox());
+      container.dispose();
+      await backend.dispose();
+      await db.close();
+    },
+  );
+
+  testWidgets('more like this shows an error, retries and shows genre-only hint', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final backend = FakeAudioBackend();
+    final externalSearch = FakeExternalSearchService(
+      results: const [
+        Track(
+          trackId: 'itunes:9',
+          trackName: 'Fallback Song',
+          trackArtist: 'Fallback Artist',
+          playlistGenre: 'iTunes',
+          durationMs: 200000,
+          isExternal: true,
+          previewUrl: 'https://audio.example/fallback.m4a',
+          primaryGenre: 'Rock',
+        ),
+      ],
+    );
+    final container = await pumpMusicApp(
+      tester,
+      db: db,
+      settings: onboardedSettings,
+      catalog: [sampleTrack],
+      backend: backend,
+      externalSearch: externalSearch,
+      similarError: const ApiException('Backend rejected the request (HTTP 422)'),
+    );
+    final api = container.read(apiClientProvider) as _FakeApiClient;
+
+    await tester.tap(find.text('Search'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'Fallback');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Fallback Song'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('More like this'));
+    await tester.tap(find.text('More like this'));
+    await tester.pumpAndSettle();
+    expect(find.text('Backend rejected the request (HTTP 422)'), findsOneWidget);
+    expect(find.text('Retry'), findsOneWidget);
+    expect(api.similarCalls, 1);
+
+    api.similarError = null;
+    api.similarResponse = const SimilarExternalResponse(
+      modelVersion: 'v1.0',
+      mode: 'genre_only',
+      recommendations: [
+        Recommendation(
+          trackId: 'track-1',
+          trackName: 'Test Song',
+          trackArtist: 'Test Artist',
+          playlistGenre: 'pop',
+          score: 0.7,
+          explore: false,
+        ),
+      ],
+    );
+    await tester.ensureVisible(find.text('Retry'));
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+
+    expect(api.similarCalls, 2);
+    expect(find.text('Approximate result (genre only)'), findsOneWidget);
+    expect(find.text('Test Song'), findsOneWidget);
+    expect(await db.getListenEvents(), isEmpty);
 
     await tester.pumpWidget(const SizedBox());
     container.dispose();

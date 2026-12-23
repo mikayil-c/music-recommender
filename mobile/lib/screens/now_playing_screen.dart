@@ -3,8 +3,11 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../api.dart';
+import '../db.dart';
 import '../player.dart';
 import '../theme.dart';
+import '../widgets/recommendation_card.dart';
 
 /// Now Playing screen with real 30-second preview playback controls.
 class NowPlayingScreen extends ConsumerWidget {
@@ -317,11 +320,212 @@ class NowPlayingScreen extends ConsumerWidget {
                           ),
                         ],
                       ),
+                      if (isExternal) ...[
+                        const SizedBox(height: 18),
+                        _SimilarExternalSection(
+                          key: ValueKey(
+                            '${track.trackId}|${track.previewUrl ?? ''}',
+                          ),
+                          track: track,
+                        ),
+                      ],
                     ],
                   ),
                 ),
               ),
             ),
+    );
+  }
+}
+
+enum _SimilarPhase { idle, loading, success, error }
+
+/// "More like this" flow for the currently playing external preview.
+///
+/// Only the external seed's metadata and preview URL are sent to the backend;
+/// the seed never writes a listen event. Result rows are catalog tracks and
+/// play through the normal catalog path.
+class _SimilarExternalSection extends ConsumerStatefulWidget {
+  const _SimilarExternalSection({super.key, required this.track});
+
+  final Track track;
+
+  @override
+  ConsumerState<_SimilarExternalSection> createState() =>
+      _SimilarExternalSectionState();
+}
+
+class _SimilarExternalSectionState
+    extends ConsumerState<_SimilarExternalSection> {
+  _SimilarPhase _phase = _SimilarPhase.idle;
+  SimilarExternalResponse? _response;
+  String? _error;
+  String? _openingTrackId;
+
+  Future<void> _load() async {
+    if (_phase == _SimilarPhase.loading) {
+      return;
+    }
+    final previewUrl = widget.track.previewUrl?.trim() ?? '';
+    if (previewUrl.isEmpty) {
+      setState(() {
+        _phase = _SimilarPhase.error;
+        _error = 'Preview not available for this track';
+      });
+      return;
+    }
+    setState(() {
+      _phase = _SimilarPhase.loading;
+      _error = null;
+    });
+    try {
+      final settings = ref.read(settingsProvider);
+      final db = ref.read(databaseProvider);
+      final api = ref.read(apiClientProvider);
+      final now = ref.read(clockProvider)();
+      final events = await db.getRecentListenEvents(limit: 500);
+      final sessionId = await db.currentSessionId(now);
+      final response = await api.similarExternal(
+        title: widget.track.trackName,
+        artist: widget.track.trackArtist,
+        primaryGenre: widget.track.primaryGenre,
+        previewUrl: previewUrl,
+        now: now,
+        sessionId: sessionId,
+        events: events,
+        favoriteGenres: settings.favoriteGenres,
+        limit: 20,
+        mode: 'context',
+      );
+      if (!mounted) {
+        return;
+      }
+      final seen = <String>{};
+      final unique = <Recommendation>[
+        for (final item in response.recommendations)
+          if (seen.add(item.trackId)) item,
+      ];
+      setState(() {
+        _phase = _SimilarPhase.success;
+        _response = SimilarExternalResponse(
+          modelVersion: response.modelVersion,
+          mode: response.mode,
+          recommendations: unique,
+        );
+      });
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _phase = _SimilarPhase.error;
+        _error = error is ApiException
+            ? error.message
+            : 'Could not load similar tracks';
+      });
+    }
+  }
+
+  Future<void> _openResult(Recommendation item) async {
+    if (_openingTrackId != null) {
+      return;
+    }
+    setState(() => _openingTrackId = item.trackId);
+    try {
+      final track = await ref.read(apiClientProvider).getTrack(item.trackId);
+      if (!mounted) {
+        return;
+      }
+      await ref
+          .read(playerProvider.notifier)
+          .play(track, source: 'recommendation');
+    } on ApiException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not start playback')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _openingTrackId = null);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final response = _response;
+    final loading = _phase == _SimilarPhase.loading;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_phase == _SimilarPhase.idle ||
+            _phase == _SimilarPhase.loading)
+          Center(
+            child: FilledButton.tonalIcon(
+              onPressed: loading ? null : () => unawaited(_load()),
+              icon: loading
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.queue_music_rounded),
+              label: const Text('More like this'),
+            ),
+          ),
+        if (_phase == _SimilarPhase.error) ...[
+          Text(
+            _error ?? 'Could not load similar tracks',
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.error,
+            ),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 8),
+          Center(
+            child: OutlinedButton.icon(
+              onPressed: () => unawaited(_load()),
+              icon: const Icon(Icons.refresh_rounded),
+              label: const Text('Retry'),
+            ),
+          ),
+        ],
+        if (_phase == _SimilarPhase.success && response != null) ...[
+          Text(
+            'More like this',
+            style: theme.textTheme.titleMedium,
+            textAlign: TextAlign.center,
+          ),
+          if (response.isGenreOnly) ...[
+            const SizedBox(height: 6),
+            Text(
+              'Approximate result (genre only)',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+              textAlign: TextAlign.center,
+            ),
+          ],
+          const SizedBox(height: 10),
+          for (var i = 0; i < response.recommendations.length; i++)
+            RecommendationCard(
+              item: response.recommendations[i],
+              index: i,
+              loading: _openingTrackId == response.recommendations[i].trackId,
+              onTap: () => unawaited(_openResult(response.recommendations[i])),
+            ),
+        ],
+      ],
     );
   }
 }
