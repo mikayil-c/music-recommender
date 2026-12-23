@@ -50,6 +50,49 @@ EXPLORATION_TOP_GENRES = 3
 VARIATION_POOL_FACTOR = 3
 VARIATION_TEMPERATURE = 0.35
 RECOMMEND_MODES = ("context", "general")
+SIMILAR_CANDIDATE_COUNT = 200
+GENRE_SIMILARITY_BOOST = 0.10
+
+# Weighted audio sub-vector for external-track similarity. Reliable features
+# (weight 1.0): energy, acousticness, loudness, instrumentalness. Medium
+# features (weight 0.5): danceability, valence. Columns refer to the order in
+# ml/preprocess.py: bounded features 0..6, loudness at scaled index 10.
+EXTERNAL_AUDIO_COLUMNS = (
+    ("danceability", 0, 0.5),
+    ("energy", 1, 1.0),
+    ("valence", 2, 0.5),
+    ("acousticness", 4, 1.0),
+    ("instrumentalness", 5, 1.0),
+    ("loudness", 10, 1.0),
+)
+EXTERNAL_AUDIO_WEIGHTS = np.asarray(
+    [weight for _, _, weight in EXTERNAL_AUDIO_COLUMNS], dtype=np.float64
+)
+EXTERNAL_AUDIO_INDICES = [index for _, index, _ in EXTERNAL_AUDIO_COLUMNS]
+CLASSIC_GENRES = ("pop", "rock", "rap", "latin", "r&b", "edm")
+EXTERNAL_GENRE_MAP = {
+    "pop": "pop",
+    "rock": "rock",
+    "alternative": "rock",
+    "metal": "rock",
+    "hard rock": "rock",
+    "rap": "rap",
+    "hip-hop/rap": "rap",
+    "hip hop/rap": "rap",
+    "hip-hop": "rap",
+    "r&b/soul": "r&b",
+    "r&b": "r&b",
+    "soul": "r&b",
+    "latin": "latin",
+    "latino": "latin",
+    "pop latino": "latin",
+    "reggaeton": "latin",
+    "edm": "edm",
+    "dance": "edm",
+    "electronic": "edm",
+    "dance/electronic": "edm",
+}
+Z_CLIP = 3.0
 SESSION_ADAPTATION_WINDOW = 5
 SESSION_NEGATIVE_THRESHOLD = 3
 SESSION_COMPLETED_WINDOW = 5
@@ -384,6 +427,204 @@ def rank_candidates(
     return [
         (int(selected_rows[position]), float(best_scores[position]))
         for position in order
+    ]
+
+
+def map_external_genre(primary_genre: str | None) -> str | None:
+    """Map an external provider genre name to one of the catalog genres."""
+    if primary_genre is None:
+        return None
+    normalized = " ".join(str(primary_genre).strip().lower().split())
+    return EXTERNAL_GENRE_MAP.get(normalized)
+
+
+def _skewed_value(value: float) -> float:
+    """Compress a skewed 0-1 feature like `ml/preprocess.py`."""
+    clipped = min(max(float(value), 0.0), 1.0)
+    return math.log1p(clipped * 10.0) / math.log1p(10.0)
+
+
+def external_audio_matrix(vectors: np.ndarray) -> np.ndarray:
+    """Weighted, L2-normalized 6-D audio sub-vectors for catalog tracks."""
+    matrix = np.asarray(vectors, dtype=np.float64)
+    if matrix.ndim != 2 or matrix.shape[1] == 0:
+        return np.empty((len(matrix), len(EXTERNAL_AUDIO_COLUMNS)))
+    if matrix.shape[1] > max(EXTERNAL_AUDIO_INDICES):
+        selected = matrix[:, EXTERNAL_AUDIO_INDICES]
+    elif matrix.shape[1] == len(EXTERNAL_AUDIO_COLUMNS):
+        selected = matrix
+    else:
+        selected = np.zeros((len(matrix), len(EXTERNAL_AUDIO_COLUMNS)))
+        take = min(matrix.shape[1], len(EXTERNAL_AUDIO_COLUMNS))
+        selected[:, :take] = matrix[:, :take]
+    weighted = selected * np.sqrt(EXTERNAL_AUDIO_WEIGHTS)
+    return normalize_rows(weighted)
+
+
+def external_audio_vector(features: dict[str, float], scaler: object) -> np.ndarray:
+    """Build the weighted 6-D query vector matching the preprocessing scaler."""
+    bounded = {
+        name: min(max(float(features[name]), 0.0), 1.0)
+        for name in (
+            "danceability",
+            "energy",
+            "valence",
+            "acousticness",
+            "instrumentalness",
+        )
+    }
+    instrumentalness = 2.0 * _skewed_value(bounded["instrumentalness"]) - 1.0
+    loudness = float(features["loudness"])
+    mean = np.asarray(scaler.mean_, dtype=np.float64)
+    scale = np.asarray(scaler.scale_, dtype=np.float64)
+    safe_scale = np.where(scale == 0.0, 1.0, scale)
+    loudness_scaled = float(
+        np.clip((loudness - mean[0]) / safe_scale[0], -Z_CLIP, Z_CLIP) / Z_CLIP
+    )
+    values = np.asarray(
+        [
+            2.0 * bounded["danceability"] - 1.0,
+            2.0 * bounded["energy"] - 1.0,
+            2.0 * bounded["valence"] - 1.0,
+            2.0 * bounded["acousticness"] - 1.0,
+            instrumentalness,
+            loudness_scaled,
+        ],
+        dtype=np.float64,
+    )
+    return normalize_vector(values * np.sqrt(EXTERNAL_AUDIO_WEIGHTS))
+
+
+def external_similarity_scores(
+    audio_matrix: np.ndarray,
+    query_vector: np.ndarray,
+    tracks: pd.DataFrame,
+    mapped_genre: str | None,
+) -> np.ndarray:
+    """Weighted audio cosine plus a soft genre similarity boost."""
+    scores = audio_matrix @ query_vector
+    if mapped_genre is not None:
+        genres = tracks["playlist_genre"].astype(str).str.lower().to_numpy()
+        scores = scores + (genres == mapped_genre) * GENRE_SIMILARITY_BOOST
+    return scores
+
+
+def select_top_similarity_rows(
+    scores: np.ndarray, limit: int = SIMILAR_CANDIDATE_COUNT
+) -> list[int]:
+    """Row indices ordered by descending similarity score."""
+    if limit <= 0 or len(scores) == 0:
+        return []
+    order = np.argsort(-np.asarray(scores, dtype=np.float64), kind="mergesort")
+    return [int(row) for row in order[:limit]]
+
+
+def genre_candidate_rows(
+    tracks: pd.DataFrame,
+    mapped_genre: str,
+    limit: int = SIMILAR_CANDIDATE_COUNT,
+) -> list[int]:
+    """Catalog rows of one genre ordered by popularity (genre-only fallback)."""
+    if limit <= 0 or len(tracks) == 0:
+        return []
+    genres = tracks["playlist_genre"].astype(str).str.lower().to_numpy()
+    rows = np.flatnonzero(genres == mapped_genre)
+    if len(rows) == 0:
+        return []
+    popularity = tracks["track_popularity"].to_numpy(dtype=np.float64)
+    track_ids = tracks["track_id"].astype(str).to_numpy()
+    order = np.lexsort((track_ids, -popularity))
+    allowed = set(int(row) for row in rows)
+    chosen = [int(row) for row in order if int(row) in allowed]
+    return chosen[:limit]
+
+
+def rank_external_candidates(
+    events: pd.DataFrame,
+    tracks: pd.DataFrame,
+    vectors: np.ndarray,
+    track_index: dict[str, int],
+    artifact: dict,
+    now: pd.Timestamp,
+    candidate_rows: list[int],
+    session_id: str | None = None,
+    limit: int = 20,
+    seed: int | None = None,
+    mode: str = "context",
+) -> list[dict]:
+    """Rank explicit catalog candidates with the existing user/session ranker."""
+    if limit <= 0 or not candidate_rows:
+        return []
+    if mode not in RECOMMEND_MODES:
+        raise ValueError(f"Unknown recommendation mode: {mode}")
+    rows = [int(row) for row in candidate_rows]
+    now = pd.Timestamp(now)
+    history = history_before(events, now)
+    bucket = common.hour_bucket(now.hour)
+
+    if mode == "general":
+        if len(history) == 0:
+            profiles = np.empty((0, vectors.shape[1]), dtype=np.float64)
+        else:
+            profiles = build_taste_profiles(
+                history, vectors, track_index, now, bucket
+            )
+        if profiles.size == 0 or not np.any(profiles):
+            paired = [(row, 0.0) for row in rows]
+        else:
+            scores = vectors[rows].astype(np.float64) @ profiles.T
+            best = scores.max(axis=1)
+            order = np.argsort(-best, kind="mergesort")
+            paired = [(rows[position], float(best[position])) for position in order]
+    else:
+        if len(history) == 0:
+            profiles = np.empty((0, vectors.shape[1]), dtype=np.float64)
+        else:
+            profiles = build_taste_profiles(
+                history, vectors, track_index, now, bucket
+            )
+        state = UserFeatureState(tracks, vectors)
+        for _, event in history.iterrows():
+            when = pd.Timestamp(event["started_at"])
+            state.update(
+                track_index[str(event["track_id"])],
+                when,
+                common.hour_bucket(when.hour),
+                str(event["action"]),
+                float(event["completion_ratio"]),
+                float(event["listened_ms"]),
+                str(event["session_id"]),
+            )
+        features = state.feature_matrix(rows, now, bucket, profiles, session_id)
+        frame = pd.DataFrame(features, columns=FEATURE_NAMES)
+        probabilities = predict_scores(artifact, frame, "model")
+        adapted_rows, adapted_scores = apply_session_adaptation(
+            rows,
+            probabilities,
+            history,
+            vectors,
+            track_index,
+            session_id,
+        )
+        order = np.argsort(-adapted_scores, kind="mergesort")
+        paired = [
+            (int(adapted_rows[position]), float(adapted_scores[position]))
+            for position in order
+        ]
+
+    paired_rows = [row for row, _ in paired]
+    paired_scores = [score for _, score in paired]
+    varied_rows, varied_scores = apply_variation(
+        paired_rows, paired_scores, limit, seed
+    )
+    track_ids = tracks["track_id"].to_numpy()
+    return [
+        {
+            "track_id": str(track_ids[row]),
+            "score": float(score),
+            "explore": False,
+        }
+        for row, score in zip(varied_rows, varied_scores)
     ]
 
 

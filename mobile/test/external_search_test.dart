@@ -64,6 +64,7 @@ void main() {
               'previewUrl': 'https://audio.example/askin.m4a',
               'artworkUrl100': 'https://art.example/askin.jpg',
               'trackTimeMillis': 241000,
+              'primaryGenreName': 'Rock',
             },
             {
               'trackId': 2,
@@ -101,7 +102,9 @@ void main() {
       expect(results[0].isExternal, isTrue);
       expect(results[0].previewUrl, 'https://audio.example/askin.m4a');
       expect(results[0].artworkUrl100, 'https://art.example/askin.jpg');
+      expect(results[0].primaryGenre, 'Rock');
       expect(results[1].trackName, 'Seni Yazdım');
+      expect(results[1].primaryGenre, isNull);
       expect(adapter.requests, hasLength(1));
       final request = adapter.requests.single;
       expect(request.uri.host, 'itunes.apple.com');
@@ -140,6 +143,7 @@ void main() {
     expect(results.single.trackArtist, 'Müslüm Gürses');
     expect(results.single.trackId, 'deezer:42');
     expect(results.single.playlistGenre, 'Deezer');
+    expect(results.single.primaryGenre, isNull);
     expect(results.single.durationMs, 235000);
     expect(results.single.previewUrl, 'https://audio.example/nilufer.mp3');
     expect(results.single.artworkUrl100, 'https://art.example/nilufer.jpg');

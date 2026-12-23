@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
+import joblib
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -26,6 +27,11 @@ except ImportError:  # running as a plain script from another working directory
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ml import recommender as rec
 
+try:
+    from . import external_similar as external
+except ImportError:  # running as a plain script from another working directory
+    import external_similar as external
+
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
 MODEL_VERSION = "v1.0"
@@ -36,6 +42,10 @@ MAX_QUERY_LENGTH = 200
 MAX_GENRES = 20
 MAX_GENRE_LENGTH = 40
 MAX_SEED = 2**32 - 1
+MAX_TITLE_LENGTH = 200
+MAX_ARTIST_LENGTH = 200
+MAX_PRIMARY_GENRE_LENGTH = 100
+MAX_PREVIEW_URL_LENGTH = 2048
 
 EVENT_COLUMNS = [
     "event_id",
@@ -146,11 +156,49 @@ class RecommendResponse(BaseModel):
     recommendations: list[Recommendation]
 
 
+class SimilarExternalRequest(BaseModel):
+    """Request body for POST /similar/external."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=MAX_TITLE_LENGTH)
+    artist: str = Field(min_length=1, max_length=MAX_ARTIST_LENGTH)
+    primary_genre: str | None = Field(
+        default=None, max_length=MAX_PRIMARY_GENRE_LENGTH
+    )
+    preview_url: str = Field(min_length=1, max_length=MAX_PREVIEW_URL_LENGTH)
+    now: AwareDatetime
+    limit: int = Field(default=20, ge=1, le=MAX_LIMIT)
+    session_id: str = Field(min_length=1, max_length=MAX_ID_LENGTH)
+    events: list[Event] = Field(default_factory=list, max_length=MAX_EVENTS)
+    favorite_genres: list[
+        Annotated[str, Field(min_length=1, max_length=MAX_GENRE_LENGTH)]
+    ] = Field(default_factory=list, max_length=MAX_GENRES)
+    seed: int | None = Field(default=None, ge=0, le=MAX_SEED)
+    mode: Literal["context", "general"] = "context"
+
+
+class SimilarExternalResponse(BaseModel):
+    """Response body for POST /similar/external."""
+
+    model_version: str
+    mode: Literal["audio", "genre_only"]
+    recommendations: list[Recommendation]
+
+
 class HealthResponse(BaseModel):
     """Response body for GET /health."""
 
     status: str
     model_version: str
+
+
+class NeutralScaler:
+    """Identity fallback scaler for injected test catalogs without a scaler."""
+
+    def __init__(self) -> None:
+        self.mean_ = np.zeros(5, dtype=np.float64)
+        self.scale_ = np.ones(5, dtype=np.float64)
 
 
 class CatalogState:
@@ -162,11 +210,14 @@ class CatalogState:
         vectors: np.ndarray,
         track_index: dict[str, int],
         artifact: dict,
+        scaler: Any | None = None,
     ) -> None:
         self.tracks = tracks.reset_index(drop=True)
         self.vectors = np.asarray(vectors, dtype=np.float32)
         self.track_index = {str(key): int(value) for key, value in track_index.items()}
         self.artifact = artifact
+        self.scaler = scaler if scaler is not None else NeutralScaler()
+        self.audio_matrix = rec.external_audio_matrix(self.vectors)
         self.name_lower = self.tracks["track_name"].astype(str).str.lower()
         self.artist_lower = self.tracks["track_artist"].astype(str).str.lower()
         self.records = [
@@ -194,7 +245,14 @@ def load_state(data_dir: Path = DATA_DIR) -> CatalogState:
     vectors_file = data_dir / "track_vectors.npy"
     index_file = data_dir / "track_index.json"
     ranker_file = data_dir / "ranker.joblib"
-    for path in (tracks_file, vectors_file, index_file, ranker_file):
+    scaler_file = data_dir / "scaler.joblib"
+    for path in (
+        tracks_file,
+        vectors_file,
+        index_file,
+        ranker_file,
+        scaler_file,
+    ):
         if not path.exists():
             raise FileNotFoundError(
                 f"Missing {path.name}. Run ml/preprocess.py, ml/simulator.py "
@@ -204,7 +262,8 @@ def load_state(data_dir: Path = DATA_DIR) -> CatalogState:
     vectors = np.load(vectors_file)
     track_index = json.loads(index_file.read_text(encoding="utf-8"))
     artifact = rec.load_ranker(ranker_file)
-    return CatalogState(tracks, vectors, track_index, artifact)
+    scaler = joblib.load(scaler_file)
+    return CatalogState(tracks, vectors, track_index, artifact, scaler=scaler)
 
 
 def events_frame(events: list[Event]) -> pd.DataFrame:
@@ -231,8 +290,13 @@ def events_frame(events: list[Event]) -> pd.DataFrame:
     )
 
 
-def create_app(state: CatalogState | None = None) -> FastAPI:
-    """Create the FastAPI app, optionally with an injected catalog state."""
+def create_app(
+    state: CatalogState | None = None,
+    *,
+    preview_fetcher: Any | None = None,
+    audio_analyzer: Any | None = None,
+) -> FastAPI:
+    """Create the FastAPI app, optionally with injected catalog and services."""
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -240,7 +304,17 @@ def create_app(state: CatalogState | None = None) -> FastAPI:
             application.state.catalog = state
         else:
             application.state.catalog = load_state()
-        yield
+        fetcher = preview_fetcher or external.PreviewFetcher()
+        analyzer = audio_analyzer or external.ReccoBeatsAnalyzer()
+        application.state.preview_fetcher = fetcher
+        application.state.audio_analyzer = analyzer
+        try:
+            yield
+        finally:
+            for service in (fetcher, analyzer):
+                close = getattr(service, "close", None)
+                if callable(close):
+                    close()
 
     application = FastAPI(
         title="Context-Aware Music Recommender",
@@ -357,6 +431,102 @@ def create_app(state: CatalogState | None = None) -> FastAPI:
             )
         return RecommendResponse(
             model_version=MODEL_VERSION, recommendations=recommendations
+        )
+
+    @application.post(
+        "/similar/external", response_model=SimilarExternalResponse
+    )
+    def similar_external_endpoint(
+        payload: SimilarExternalRequest, request: Request
+    ) -> SimilarExternalResponse:
+        """Find catalog tracks similar to one transient external preview."""
+        catalog: CatalogState = request.app.state.catalog
+        try:
+            external.validate_preview_url(payload.preview_url)
+        except external.PreviewUrlError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        mapped_genre = rec.map_external_genre(payload.primary_genre)
+        fetcher = request.app.state.preview_fetcher
+        analyzer = request.app.state.audio_analyzer
+        mode: Literal["audio", "genre_only"] = "audio"
+        candidate_rows: list[int] | None = None
+        try:
+            downloaded = fetcher.fetch(payload.preview_url)
+            features = analyzer.analyze(
+                downloaded.data, downloaded.content_type
+            )
+            query_vector = rec.external_audio_vector(
+                features, catalog.scaler
+            )
+            if not np.any(query_vector):
+                raise external.AnalysisError("Audio vector is empty")
+            scores = rec.external_similarity_scores(
+                catalog.audio_matrix,
+                query_vector,
+                catalog.tracks,
+                mapped_genre,
+            )
+            candidate_rows = rec.select_top_similarity_rows(
+                scores, rec.SIMILAR_CANDIDATE_COUNT
+            )
+        except external.PreviewUrlError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception:
+            candidate_rows = None
+
+        if candidate_rows is None:
+            if mapped_genre is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Could not analyze the external preview and no "
+                        "catalog genre mapping is available"
+                    ),
+                )
+            candidate_rows = rec.genre_candidate_rows(
+                catalog.tracks,
+                mapped_genre,
+                rec.SIMILAR_CANDIDATE_COUNT,
+            )
+            mode = "genre_only"
+
+        if not candidate_rows:
+            raise HTTPException(
+                status_code=422,
+                detail="No catalog tracks are available for this request",
+            )
+
+        items = rec.rank_external_candidates(
+            events_frame(payload.events),
+            catalog.tracks,
+            catalog.vectors,
+            catalog.track_index,
+            catalog.artifact,
+            pd.Timestamp(payload.now),
+            candidate_rows,
+            session_id=payload.session_id,
+            limit=payload.limit,
+            seed=payload.seed,
+            mode=payload.mode,
+        )
+        recommendations = []
+        for item in items:
+            record = catalog.records[catalog.track_index[item["track_id"]]]
+            recommendations.append(
+                Recommendation(
+                    track_id=item["track_id"],
+                    track_name=record["track_name"],
+                    track_artist=record["track_artist"],
+                    playlist_genre=record["playlist_genre"],
+                    score=item["score"],
+                    explore=item["explore"],
+                )
+            )
+        return SimilarExternalResponse(
+            model_version=MODEL_VERSION,
+            mode=mode,
+            recommendations=recommendations,
         )
 
     return application

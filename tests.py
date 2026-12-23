@@ -5,13 +5,16 @@ Run from the repository root with `pytest`.
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 from datetime import date
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parent
@@ -19,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "ml"))
 
 import backend.main as backend
+from backend import external_similar as ext
 import common
 import evaluate as ev
 import preprocess as pp
@@ -1373,3 +1377,408 @@ def test_backend_is_stateless_and_writes_no_files() -> None:
 
         second_cold = client.post("/recommend", json=cold_payload).json()
         assert second_cold == first_cold
+
+
+SAMPLE_FEATURES = {
+    "danceability": 0.62,
+    "energy": 0.81,
+    "valence": 0.45,
+    "acousticness": 0.18,
+    "instrumentalness": 0.02,
+    "loudness": -5.6,
+    "speechiness": 0.08,
+    "liveness": 0.14,
+    "tempo": 124.0,
+}
+
+
+class _FakeFetcher:
+    """Deterministic in-memory preview fetcher for endpoint tests."""
+
+    def __init__(self, audio: bytes = b"fake-preview-bytes", error=None) -> None:
+        self.audio = audio
+        self.error = error
+        self.urls: list[str] = []
+
+    def fetch(self, url: str) -> ext.PreviewAudio:
+        self.urls.append(url)
+        if self.error is not None:
+            raise self.error
+        return ext.PreviewAudio(self.audio, "audio/mp4")
+
+
+class _FakeAnalyzer:
+    """Deterministic analyzer returning fixed features or raising."""
+
+    def __init__(self, features=None, error=None) -> None:
+        self.features = features or dict(SAMPLE_FEATURES)
+        self.error = error
+        self.calls: list[tuple[bytes, str]] = []
+
+    def analyze(self, audio: bytes, content_type: str) -> dict[str, float]:
+        self.calls.append((audio, content_type))
+        if self.error is not None:
+            raise self.error
+        return dict(self.features)
+
+
+def make_similar_payload(**overrides) -> dict:
+    """Build a valid POST /similar/external payload."""
+    payload = make_recommend_payload(
+        events=make_api_history(),
+        seed=None,
+    )
+    payload.update(
+        {
+            "title": "External Song",
+            "artist": "External Artist",
+            "primary_genre": "Rock",
+            "preview_url": (
+                "https://audio-ssl.itunes.apple.com/preview/file.m4a"
+            ),
+        }
+    )
+    payload.update(overrides)
+    return payload
+
+
+def test_external_genre_mapping_and_feature_weights() -> None:
+    assert rec.map_external_genre("Pop") == "pop"
+    assert rec.map_external_genre("Rock") == "rock"
+    assert rec.map_external_genre("Hip-Hop/Rap") == "rap"
+    assert rec.map_external_genre("R&B/Soul") == "r&b"
+    assert rec.map_external_genre("Pop Latino") == "latin"
+    assert rec.map_external_genre("Dance") == "edm"
+    assert rec.map_external_genre("Electronic") == "edm"
+    assert rec.map_external_genre("Country") is None
+    assert rec.map_external_genre(None) is None
+
+    class _Scaler:
+        mean_ = np.array([0.0, 0.0, 0.0, 0.0, 0.0])
+        scale_ = np.array([1.0, 1.0, 1.0, 1.0, 1.0])
+
+    features = {
+        "danceability": 0.75,
+        "energy": 0.75,
+        "valence": 0.75,
+        "acousticness": 0.75,
+        "instrumentalness": 0.25,
+        "loudness": 0.0,
+    }
+    vector = rec.external_audio_vector(features, _Scaler())
+    assert np.isclose(np.linalg.norm(vector), 1.0)
+    # energy (weight 1.0) / danceability (weight 0.5) -> sqrt(2)
+    assert vector[1] / vector[0] == pytest.approx(math.sqrt(2.0), rel=1e-6)
+    # valence (weight 0.5) and acousticness (weight 1.0) differ by sqrt(2)
+    assert vector[3] / vector[2] == pytest.approx(math.sqrt(2.0), rel=1e-6)
+
+
+def test_external_similarity_applies_soft_genre_boost() -> None:
+    tracks = pd.DataFrame(
+        {
+            "playlist_genre": ["rock", "pop", "rock"],
+            "track_id": ["a", "b", "c"],
+        }
+    )
+    audio_matrix = np.eye(3, dtype=np.float64)
+    query = np.array([1.0, 0.0, 0.0])
+    plain = rec.external_similarity_scores(
+        audio_matrix, query, tracks, None
+    )
+    boosted = rec.external_similarity_scores(
+        audio_matrix, query, tracks, "rock"
+    )
+    assert plain[0] == pytest.approx(1.0)
+    assert boosted[0] == pytest.approx(1.1)
+    assert boosted[2] == pytest.approx(0.1)
+    # Non-matching genres keep their audio score (soft boost, not a filter).
+    assert boosted[1] == pytest.approx(plain[1])
+
+
+def test_external_preview_url_allowlist() -> None:
+    valid = [
+        "https://audio-ssl.itunes.apple.com/preview/file.m4a",
+        "https://cdnt-preview.dzcdn.net/stream/abc.mp3",
+        "https://cdn-preview-1.dzcdn.net/stream/abc.mp3",
+        "https://cdn2-preview-3.dzcdn.net/stream/abc.mp3",
+    ]
+    for url in valid:
+        assert ext.validate_preview_url(url) == url
+
+    invalid = [
+        "http://audio-ssl.itunes.apple.com/preview/file.m4a",
+        "https://evil.example/preview/file.m4a",
+        "https://audio-ssl.itunes.apple.com.evil.example/file.m4a",
+        "https://good.host@evil.example/file.m4a",
+        "https://audio-ssl.itunes.apple.com@evil.example/file.m4a",
+        "https://user:pass@audio-ssl.itunes.apple.com/file.m4a",
+        "https://cdnt-preview.dzcdn.net.evil.example/file.mp3",
+        "https://cdn-preview.dzcdn.net:8443/file.mp3",
+        "https://audio-ssl.itunes.apple.com/",
+        "ftp://audio-ssl.itunes.apple.com/file.m4a",
+        "not a url",
+    ]
+    for url in invalid:
+        with pytest.raises(ext.PreviewUrlError):
+            ext.validate_preview_url(url)
+
+
+def test_preview_fetcher_rejects_redirects_bad_type_and_oversized_body() -> None:
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if request.url.path == "/redirect.m4a":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://evil.example/file.m4a"},
+            )
+        if request.url.path == "/html.m4a":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html"},
+                content=b"<html></html>",
+            )
+        if request.url.path == "/huge.m4a":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "audio/mp4"},
+                content=b"x" * (ext.MAX_PREVIEW_BYTES + 1),
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "audio/mp4"},
+            content=b"audio-bytes",
+        )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport, follow_redirects=False) as client:
+        fetcher = ext.PreviewFetcher(client=client)
+        good = fetcher.fetch(
+            "https://audio-ssl.itunes.apple.com/good.m4a"
+        )
+        assert good.data == b"audio-bytes"
+        assert good.content_type == "audio/mp4"
+
+        with pytest.raises(ext.PreviewUrlError):
+            fetcher.fetch("https://audio-ssl.itunes.apple.com/redirect.m4a")
+        with pytest.raises(ext.PreviewUrlError):
+            fetcher.fetch("https://audio-ssl.itunes.apple.com/html.m4a")
+        with pytest.raises(ext.PreviewUrlError):
+            fetcher.fetch("https://audio-ssl.itunes.apple.com/huge.m4a")
+
+        before = len(seen_urls)
+        with pytest.raises(ext.PreviewUrlError):
+            fetcher.fetch("https://good.host@evil.example/file.m4a")
+        with pytest.raises(ext.PreviewUrlError):
+            fetcher.fetch("http://audio-ssl.itunes.apple.com/good.m4a")
+        assert len(seen_urls) == before
+    assert all("evil.example" not in url for url in seen_urls)
+
+
+def test_reccobeats_analyzer_retries_429_once_and_caps_retry_after() -> None:
+    calls: list[httpx.Request] = []
+    slept: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "30"},
+                json={"error": "Too many request, retry after 30 seconds"},
+            )
+        return httpx.Response(200, json=SAMPLE_FEATURES)
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        analyzer = ext.ReccoBeatsAnalyzer(
+            client=client, sleep=slept.append
+        )
+        features = analyzer.analyze(b"audio", "audio/mp4")
+
+    assert features["energy"] == pytest.approx(SAMPLE_FEATURES["energy"])
+    assert len(calls) == 2
+    assert slept == [5.0]
+    body = calls[0].content
+    assert b'name="audioFile"' in body
+
+    still_429 = httpx.MockTransport(
+        lambda request: httpx.Response(429, headers={"Retry-After": "1"})
+    )
+    with httpx.Client(transport=still_429) as client:
+        analyzer = ext.ReccoBeatsAnalyzer(
+            client=client, sleep=lambda _: None
+        )
+        with pytest.raises(ext.AnalysisError):
+            analyzer.analyze(b"audio", "audio/mp4")
+
+
+def test_similar_external_audio_mode_returns_only_catalog_tracks() -> None:
+    state = make_backend_state()
+    fetcher = _FakeFetcher()
+    analyzer = _FakeAnalyzer()
+    app = backend.create_app(
+        state, preview_fetcher=fetcher, audio_analyzer=analyzer
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/similar/external",
+            json=make_similar_payload(primary_genre="Rock"),
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["model_version"] == "v1.0"
+    assert body["mode"] == "audio"
+    assert len(body["recommendations"]) == 20
+    ids = [item["track_id"] for item in body["recommendations"]]
+    assert len(set(ids)) == len(ids)
+    assert all(track_id in state.track_index for track_id in ids)
+    assert fetcher.urls == [
+        "https://audio-ssl.itunes.apple.com/preview/file.m4a"
+    ]
+    assert len(analyzer.calls) == 1
+    assert analyzer.calls[0][0] == b"fake-preview-bytes"
+    assert analyzer.calls[0][1] == "audio/mp4"
+    for item in body["recommendations"]:
+        assert set(item) == {
+            "track_id",
+            "track_name",
+            "track_artist",
+            "playlist_genre",
+            "score",
+            "explore",
+        }
+
+
+def test_similar_external_falls_back_to_genre_only() -> None:
+    state = make_backend_state()
+    fetcher = _FakeFetcher()
+    analyzer = _FakeAnalyzer(error=RuntimeError("reccobeats down"))
+    app = backend.create_app(
+        state, preview_fetcher=fetcher, audio_analyzer=analyzer
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/similar/external",
+            json=make_similar_payload(primary_genre="Rock"),
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["mode"] == "genre_only"
+    assert 0 < len(body["recommendations"]) <= 20
+    assert all(
+        item["playlist_genre"] == "rock"
+        for item in body["recommendations"]
+    )
+    rock_rows = state.tracks.loc[state.tracks["playlist_genre"] == "rock"]
+    top_popularity = int(rock_rows["track_popularity"].max())
+    top_rows = rock_rows.loc[
+        rock_rows["track_popularity"] == top_popularity
+    ].sort_values("track_id")
+    assert (
+        body["recommendations"][0]["track_id"]
+        == str(top_rows.iloc[0]["track_id"])
+    )
+
+
+def test_similar_external_analyzer_failure_without_genre_is_clear_error() -> None:
+    state = make_backend_state()
+    app = backend.create_app(
+        state,
+        preview_fetcher=_FakeFetcher(),
+        audio_analyzer=_FakeAnalyzer(error=RuntimeError("down")),
+    )
+    with TestClient(app) as client:
+        unmapped = client.post(
+            "/similar/external",
+            json=make_similar_payload(primary_genre="Country"),
+        )
+        missing = client.post(
+            "/similar/external",
+            json=make_similar_payload(primary_genre=None),
+        )
+    for response in (unmapped, missing):
+        assert response.status_code == 422
+        assert response.json()["detail"]
+
+
+def test_similar_external_rejects_bad_preview_url_before_network() -> None:
+    state = make_backend_state()
+    fetcher = _FakeFetcher()
+    analyzer = _FakeAnalyzer()
+    app = backend.create_app(
+        state, preview_fetcher=fetcher, audio_analyzer=analyzer
+    )
+    invalid_urls = [
+        "http://audio-ssl.itunes.apple.com/file.m4a",
+        "https://good.host@evil.example/file.m4a",
+        "https://evil.example/file.m4a",
+    ]
+    with TestClient(app) as client:
+        for url in invalid_urls:
+            response = client.post(
+                "/similar/external",
+                json=make_similar_payload(preview_url=url),
+            )
+            assert response.status_code == 422
+    assert fetcher.urls == []
+    assert analyzer.calls == []
+
+
+def test_similar_external_validation_is_strict_and_stateless() -> None:
+    state = make_backend_state()
+    fetcher = _FakeFetcher()
+    analyzer = _FakeAnalyzer()
+    app = backend.create_app(
+        state, preview_fetcher=fetcher, audio_analyzer=analyzer
+    )
+    with TestClient(app) as client:
+        extra = make_similar_payload()
+        extra["unexpected"] = 1
+        assert (
+            client.post("/similar/external", json=extra).status_code == 422
+        )
+        assert (
+            client.post(
+                "/similar/external",
+                json=make_similar_payload(limit=0),
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/similar/external",
+                json=make_similar_payload(preview_url=""),
+            ).status_code
+            == 422
+        )
+
+        before = snapshot_files()
+        first = client.post(
+            "/similar/external", json=make_similar_payload()
+        )
+        after = snapshot_files()
+        second = client.post(
+            "/similar/external", json=make_similar_payload()
+        )
+    assert first.status_code == 200
+    assert before == after
+    assert second.json() == first.json()
+
+
+def test_similar_external_rejects_preview_response_validation_errors() -> None:
+    state = make_backend_state()
+    app = backend.create_app(
+        state,
+        preview_fetcher=_FakeFetcher(
+            error=ext.PreviewUrlError("Preview must be audio content")
+        ),
+        audio_analyzer=_FakeAnalyzer(),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/similar/external", json=make_similar_payload()
+        )
+    assert response.status_code == 422
+    assert "audio" in response.json()["detail"].lower()

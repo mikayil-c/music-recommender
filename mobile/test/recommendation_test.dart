@@ -268,6 +268,43 @@ void main() {
     );
     expect(general['mode'], 'general');
     expect(general['seed'], 7);
+
+    final similar = buildSimilarExternalPayload(
+      title: 'External Song',
+      artist: 'External Artist',
+      primaryGenre: 'Rock',
+      previewUrl: 'https://audio-ssl.itunes.apple.com/preview/file.m4a',
+      now: now,
+      sessionId: 'ses-1',
+      events: const [event],
+      favoriteGenres: const ['pop'],
+      limit: 20,
+      seed: 9,
+      mode: 'context',
+    );
+    expect(similar['title'], 'External Song');
+    expect(similar['artist'], 'External Artist');
+    expect(similar['primary_genre'], 'Rock');
+    expect(
+      similar['preview_url'],
+      'https://audio-ssl.itunes.apple.com/preview/file.m4a',
+    );
+    expect(similar['session_id'], 'ses-1');
+    expect(similar['favorite_genres'], ['pop']);
+    expect(similar['events'], hasLength(1));
+    expect(similar['mode'], 'context');
+    expect(similar['seed'], 9);
+
+    final similarWithoutGenre = buildSimilarExternalPayload(
+      title: 'External Song',
+      artist: 'External Artist',
+      now: now,
+      sessionId: 'ses-1',
+      events: const [],
+      favoriteGenres: const [],
+    );
+    expect(similarWithoutGenre['primary_genre'], isNull);
+    expect(similarWithoutGenre['preview_url'], '');
   });
 
   test('computeRecommendSeed rotates with refresh, events and mode', () {
