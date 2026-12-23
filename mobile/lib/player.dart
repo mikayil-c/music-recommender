@@ -5,6 +5,7 @@ import 'package:just_audio/just_audio.dart' as ja;
 
 import 'api.dart';
 import 'db.dart';
+import 'external_search.dart';
 import 'preview.dart';
 
 /// Playback lifecycle state for the audio player.
@@ -462,7 +463,7 @@ class PlayerController extends Notifier<PlayerState> {
 
   Future<void> _resolveAndStart(Track track, int requestId) async {
     try {
-      final preview = await _resolvePreview(track);
+      var preview = await _resolvePreview(track);
       if (requestId != _requestId) {
         return;
       }
@@ -471,7 +472,24 @@ class PlayerController extends Notifier<PlayerState> {
         preview: preview,
         errorMessage: null,
       );
-      await _backend.load(preview.previewUrl);
+      try {
+        await _backend.load(preview.previewUrl);
+      } catch (_) {
+        if (requestId != _requestId) {
+          return;
+        }
+        if (!track.isExternal || !track.trackId.startsWith('deezer:')) {
+          rethrow;
+        }
+        preview = await ref
+            .read(externalSearchProvider)
+            .refreshDeezerPreview(track);
+        if (requestId != _requestId) {
+          return;
+        }
+        state = state.copyWith(preview: preview);
+        await _backend.load(preview.previewUrl);
+      }
       if (requestId != _requestId) {
         return;
       }

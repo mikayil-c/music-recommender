@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:music_recommender/api.dart';
 import 'package:music_recommender/external_search.dart';
 
 class _StubResponse {
@@ -192,6 +193,93 @@ void main() {
           (error) => error.message,
           'message',
           'iTunes search error (HTTP 503)',
+        ),
+      ),
+    );
+  });
+
+  test('refreshes a Deezer preview using the track id endpoint', () async {
+    final adapter = _RoutedAdapter({
+      'api.deezer.com': const _StubResponse({
+        'id': 42,
+        'title': 'Nilüfer',
+        'preview': 'https://audio.example/fresh.mp3',
+      }),
+    });
+    final dio = Dio();
+    dio.httpClientAdapter = adapter;
+    final service = ExternalSearchService(dio: dio);
+    const track = Track(
+      trackId: 'deezer:42',
+      trackName: 'Nilüfer',
+      trackArtist: 'Müslüm Gürses',
+      playlistGenre: 'Deezer',
+      durationMs: 235000,
+      isExternal: true,
+      previewUrl: 'https://audio.example/expired.mp3',
+      artworkUrl100: 'https://art.example/nilufer.jpg',
+    );
+
+    final preview = await service.refreshDeezerPreview(track);
+
+    expect(preview.trackName, 'Nilüfer');
+    expect(preview.artistName, 'Müslüm Gürses');
+    expect(preview.previewUrl, 'https://audio.example/fresh.mp3');
+    expect(preview.artworkUrl100, 'https://art.example/nilufer.jpg');
+    expect(adapter.requests, hasLength(1));
+    final request = adapter.requests.single;
+    expect(request.method, 'GET');
+    expect(request.uri.host, 'api.deezer.com');
+    expect(request.uri.path, '/track/42');
+    expect(request.queryParameters, isEmpty);
+  });
+
+  test('rejects a Deezer refresh without a numeric track id', () async {
+    final adapter = _RoutedAdapter({});
+    final dio = Dio();
+    dio.httpClientAdapter = adapter;
+    final service = ExternalSearchService(dio: dio);
+    const track = Track(
+      trackId: 'deezer:https://audio.example/expired.mp3',
+      trackName: 'Nilüfer',
+      trackArtist: 'Müslüm Gürses',
+      playlistGenre: 'Deezer',
+      durationMs: 235000,
+      isExternal: true,
+      previewUrl: 'https://audio.example/expired.mp3',
+    );
+
+    await expectLater(
+      service.refreshDeezerPreview(track),
+      throwsA(isA<ExternalSearchError>()),
+    );
+    expect(adapter.requests, isEmpty);
+  });
+
+  test('throws when a refreshed Deezer track has no preview', () async {
+    final adapter = _RoutedAdapter({
+      'api.deezer.com': const _StubResponse({'id': 42, 'title': 'Nilüfer'}),
+    });
+    final dio = Dio();
+    dio.httpClientAdapter = adapter;
+    final service = ExternalSearchService(dio: dio);
+    const track = Track(
+      trackId: 'deezer:42',
+      trackName: 'Nilüfer',
+      trackArtist: 'Müslüm Gürses',
+      playlistGenre: 'Deezer',
+      durationMs: 235000,
+      isExternal: true,
+      previewUrl: 'https://audio.example/expired.mp3',
+    );
+
+    await expectLater(
+      service.refreshDeezerPreview(track),
+      throwsA(
+        isA<ExternalSearchError>().having(
+          (error) => error.message,
+          'message',
+          'Deezer track has no refreshed preview',
         ),
       ),
     );

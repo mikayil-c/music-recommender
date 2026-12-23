@@ -278,7 +278,7 @@ void main() {
     },
   );
 
-  testWidgets('external results matching the catalog are hidden', (
+  testWidgets('external results matching the catalog are still shown', (
     tester,
   ) async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
@@ -312,8 +312,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('In catalog'), findsOneWidget);
-    expect(find.text('Test Song'), findsOneWidget);
-    expect(find.text('Outside catalog'), findsNothing);
+    expect(find.text('Outside catalog'), findsOneWidget);
+    expect(find.text('Test Song'), findsNWidgets(2));
+    expect(find.text('Preview'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
     container.dispose();

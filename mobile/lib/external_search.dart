@@ -10,6 +10,12 @@ import 'preview.dart';
 /// Deezer Search API endpoint used as a fallback for external tracks.
 const String deezerSearchUrl = 'https://api.deezer.com/search';
 
+/// Deezer track endpoint used to refresh an expired preview URL by id.
+const String deezerTrackUrl = 'https://api.deezer.com/track';
+
+/// Deezer track ids are numeric.
+final RegExp _deezerTrackIdPattern = RegExp(r'^\d+$');
+
 /// Timeout for one external search request.
 const Duration externalSearchTimeout = Duration(seconds: 8);
 
@@ -184,6 +190,42 @@ class ExternalSearchService {
       }
     }
     return tracks;
+  }
+
+  /// Re-fetch a Deezer track by id to obtain a fresh preview URL.
+  ///
+  /// Called once when an external Deezer track fails to load because Deezer
+  /// preview URLs include an expiry time. Throws [ExternalSearchError] if the
+  /// track id is missing or the response has no usable preview URL.
+  Future<PreviewInfo> refreshDeezerPreview(Track track) async {
+    final id = _deezerTrackId(track.trackId);
+    if (id == null) {
+      throw const ExternalSearchError('Deezer track id is missing');
+    }
+    final body = await _getJson(
+      '$deezerTrackUrl/$id',
+      queryParameters: const <String, dynamic>{},
+      serviceName: 'Deezer',
+    );
+    final previewUrl = (body['preview'] ?? '').toString().trim();
+    if (previewUrl.isEmpty) {
+      throw const ExternalSearchError('Deezer track has no refreshed preview');
+    }
+    return PreviewInfo(
+      trackName: track.trackName,
+      artistName: track.trackArtist,
+      previewUrl: previewUrl,
+      artworkUrl100: track.artworkUrl100,
+    );
+  }
+
+  String? _deezerTrackId(String trackId) {
+    const prefix = 'deezer:';
+    if (!trackId.startsWith(prefix)) {
+      return null;
+    }
+    final id = trackId.substring(prefix.length);
+    return _deezerTrackIdPattern.hasMatch(id) ? id : null;
   }
 
   bool _addUnique(Set<String> seen, String title, String artist) {

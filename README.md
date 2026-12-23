@@ -97,13 +97,17 @@ events. It never logs, caches or writes request data to disk (covered by
 `test_backend_is_stateless_and_writes_no_files`); the only files it reads are the read-only
 model artifacts in `data/`. To play a catalog track, the app separately sends only the song
 title and artist to Apple's iTunes Search API. Search also sends the query to the iTunes
-Search API (with Deezer Search as a fallback) to find tracks outside the catalog; external
-results can be previewed but stay out of listening history, likes and recommendations. No
-user id, listening history, liked tracks or settings are sent to Apple or Deezer. Preview
-URLs stay in memory for the app session and audio is streamed from the provider's CDN —
-nothing is downloaded to or stored on the device. The local development server uses plain
-HTTP and open CORS — put it behind HTTPS and restrict origins before exposing it outside
-local development.
+Search API (with Deezer Search as a fallback) to find tracks outside the catalog. Catalog
+results stay in "In catalog" and external results are always shown separately in "Outside
+catalog" — matching title/artist entries are not hidden or merged. External results can be
+previewed but stay out of listening history, likes and recommendations. If a Deezer preview
+fails to load, the app requests that track by id from
+`GET https://api.deezer.com/track/{id}` for a fresh preview URL and retries once; if that
+still fails, playback shows an error. No user id, listening history, liked tracks or
+settings are sent to Apple or Deezer. Preview URLs stay in memory for the app session and
+audio is streamed from the provider's CDN — nothing is downloaded to or stored on the
+device. The local development server uses plain HTTP and open CORS — put it behind HTTPS
+and restrict origins before exposing it outside local development.
 
 ## Design decisions
 
@@ -130,7 +134,8 @@ local development.
 - **Why external tracks are preview-only.** Tracks found through external search have no
   catalog audio features, so the recommender cannot score or recall them reliably. They
   can be searched and played for convenience, but are not stored as listening events or
-  likes and never enter the recommendation pipeline.
+  likes and never enter the recommendation pipeline. External search results are shown in
+  their own "Outside catalog" section without deduplicating them against catalog results.
 - **Why simulated data.** The Kaggle dataset has no listening history, so the project
   ships a simulator with hidden personas, time-of-day targets and realistic
   completion/skip behaviour. This makes the whole pipeline reproducible end to end, but

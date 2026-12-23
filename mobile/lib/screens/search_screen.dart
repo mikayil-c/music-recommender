@@ -8,7 +8,6 @@ import '../api.dart';
 import '../db.dart';
 import '../external_search.dart';
 import '../player.dart';
-import '../preview.dart';
 import '../theme.dart';
 
 /// Combined catalog and external search results for one query.
@@ -26,11 +25,6 @@ class SearchResults {
   final String? externalError;
 
   bool get isEmpty => catalog.isEmpty && external.isEmpty;
-}
-
-String _trackKey(Track track) {
-  return '${normalizeTitle(track.trackName)}|'
-      '${normalizeArtist(track.trackArtist)}';
 }
 
 /// Search results for the current query, combining the backend catalog with
@@ -62,13 +56,9 @@ final searchResultsProvider = FutureProvider.autoDispose
         externalError = '$error';
       }
 
-      final catalogKeys = catalog.map(_trackKey).toSet();
-      final uniqueExternal = external
-          .where((track) => !catalogKeys.contains(_trackKey(track)))
-          .toList();
       return SearchResults(
         catalog: catalog,
-        external: uniqueExternal,
+        external: external,
         catalogError: catalogError,
         externalError: externalError,
       );

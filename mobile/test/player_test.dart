@@ -3,10 +3,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:music_recommender/api.dart';
 import 'package:music_recommender/db.dart';
+import 'package:music_recommender/external_search.dart';
 import 'package:music_recommender/player.dart';
 import 'package:music_recommender/preview.dart';
 
 import 'fake_audio_backend.dart';
+import 'fake_external_search.dart';
 import 'fake_preview_resolver.dart';
 
 const Track testTrack = Track(
@@ -32,6 +34,7 @@ class _PlayerHarness {
         clockProvider.overrideWithValue(() => now),
         audioBackendProvider.overrideWithValue(backend),
         previewResolverProvider.overrideWithValue(resolver),
+        externalSearchProvider.overrideWithValue(externalSearch),
       ],
     );
   }
@@ -39,6 +42,7 @@ class _PlayerHarness {
   final AppDatabase db;
   final FakeAudioBackend backend = FakeAudioBackend();
   final FakePreviewResolver resolver = FakePreviewResolver();
+  final FakeExternalSearchService externalSearch = FakeExternalSearchService();
   late final ProviderContainer container;
   DateTime now = DateTime(2026, 12, 17, 10, 0, 0);
 
@@ -443,6 +447,118 @@ void main() {
     expect(harness.state.status, PlaybackStatus.paused);
     expect(harness.state.eventRecorded, isFalse);
     expect(await harness.db.getListenEvents(), isEmpty);
+  });
+
+  test('Deezer external track refreshes an expired preview once', () async {
+    const externalTrack = Track(
+      trackId: 'deezer:42',
+      trackName: 'Expired Song',
+      trackArtist: 'Deezer Artist',
+      playlistGenre: 'Deezer',
+      durationMs: 180000,
+      isExternal: true,
+      previewUrl: 'https://audio.example/expired.mp3',
+      artworkUrl100: 'https://art.example/cover.jpg',
+    );
+    harness.backend.failingLoadUrls.add('https://audio.example/expired.mp3');
+    harness.externalSearch.refreshedPreviewUrl =
+        'https://audio.example/fresh.mp3';
+
+    await harness.player.play(externalTrack, source: 'search');
+
+    expect(harness.state.status, PlaybackStatus.playing);
+    expect(
+      harness.state.preview?.previewUrl,
+      'https://audio.example/fresh.mp3',
+    );
+    expect(
+      harness.state.preview?.artworkUrl100,
+      'https://art.example/cover.jpg',
+    );
+    expect(harness.backend.loadedUrls, [
+      'https://audio.example/expired.mp3',
+      'https://audio.example/fresh.mp3',
+    ]);
+    expect(harness.externalSearch.refreshTrackIds, ['deezer:42']);
+    expect(harness.resolver.requestedTrackIds, isEmpty);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(await harness.db.getListenEvents(), isEmpty);
+  });
+
+  test('Deezer refresh failure shows the existing playback error', () async {
+    const externalTrack = Track(
+      trackId: 'deezer:42',
+      trackName: 'Expired Song',
+      trackArtist: 'Deezer Artist',
+      playlistGenre: 'Deezer',
+      durationMs: 180000,
+      isExternal: true,
+      previewUrl: 'https://audio.example/expired.mp3',
+    );
+    harness.backend.failingLoadUrls.add('https://audio.example/expired.mp3');
+    harness.externalSearch.refreshFailure = const ExternalSearchError(
+      'Deezer unavailable',
+    );
+
+    await harness.player.play(externalTrack, source: 'search');
+
+    expect(harness.state.status, PlaybackStatus.error);
+    expect(harness.state.errorMessage, 'Could not play preview');
+    expect(harness.state.canFinalize, isFalse);
+    expect(harness.backend.loadedUrls, ['https://audio.example/expired.mp3']);
+    expect(harness.externalSearch.refreshTrackIds, ['deezer:42']);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(await harness.db.getListenEvents(), isEmpty);
+  });
+
+  test(
+    'Deezer refresh retries only once when the fresh preview also fails',
+    () async {
+      const externalTrack = Track(
+        trackId: 'deezer:42',
+        trackName: 'Expired Song',
+        trackArtist: 'Deezer Artist',
+        playlistGenre: 'Deezer',
+        durationMs: 180000,
+        isExternal: true,
+        previewUrl: 'https://audio.example/expired.mp3',
+      );
+      harness.backend.failOnLoad = true;
+      harness.externalSearch.refreshedPreviewUrl =
+          'https://audio.example/fresh.mp3';
+
+      await harness.player.play(externalTrack, source: 'search');
+
+      expect(harness.state.status, PlaybackStatus.error);
+      expect(harness.state.errorMessage, 'Could not play preview');
+      expect(harness.backend.loadedUrls, [
+        'https://audio.example/expired.mp3',
+        'https://audio.example/fresh.mp3',
+      ]);
+      expect(harness.externalSearch.refreshTrackIds, ['deezer:42']);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(await harness.db.getListenEvents(), isEmpty);
+    },
+  );
+
+  test('iTunes external load failure is not refreshed', () async {
+    const externalTrack = Track(
+      trackId: 'itunes:1',
+      trackName: 'External Song',
+      trackArtist: 'ITunes Artist',
+      playlistGenre: 'iTunes',
+      durationMs: 180000,
+      isExternal: true,
+      previewUrl: 'https://audio.example/itunes.m4a',
+    );
+    harness.backend.failOnLoad = true;
+
+    await harness.player.play(externalTrack, source: 'search');
+
+    expect(harness.state.status, PlaybackStatus.error);
+    expect(harness.state.errorMessage, 'Could not play preview');
+    expect(harness.backend.loadedUrls, ['https://audio.example/itunes.m4a']);
+    expect(harness.externalSearch.refreshTrackIds, isEmpty);
   });
 
   test('load failure shows an error and writes no event', () async {
