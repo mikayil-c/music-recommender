@@ -4,11 +4,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:music_recommender/api.dart';
 import 'package:music_recommender/db.dart';
+import 'package:music_recommender/external_search.dart';
 import 'package:music_recommender/main.dart';
 import 'package:music_recommender/player.dart';
 import 'package:music_recommender/preview.dart';
 
 import 'fake_audio_backend.dart';
+import 'fake_external_search.dart';
 import 'fake_preview_resolver.dart';
 
 const Track sampleTrack = Track(
@@ -75,6 +77,7 @@ Future<ProviderContainer> pumpMusicApp(
   List<Track> catalog = const [],
   FakeAudioBackend? backend,
   FakePreviewResolver? resolver,
+  FakeExternalSearchService? externalSearch,
 }) async {
   final container = ProviderContainer(
     overrides: [
@@ -84,6 +87,9 @@ Future<ProviderContainer> pumpMusicApp(
       audioBackendProvider.overrideWithValue(backend ?? FakeAudioBackend()),
       previewResolverProvider.overrideWithValue(
         resolver ?? FakePreviewResolver(),
+      ),
+      externalSearchProvider.overrideWithValue(
+        externalSearch ?? FakeExternalSearchService(),
       ),
     ],
   );
@@ -182,6 +188,133 @@ void main() {
     expect(events.single.listenedMs, 3000);
     expect(events.single.durationMs, 30000);
     expect(events.single.source, 'search');
+
+    await tester.pumpWidget(const SizedBox());
+    container.dispose();
+    await backend.dispose();
+    await db.close();
+  });
+
+  testWidgets(
+    'searches and plays an external preview without recommendations',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final backend = FakeAudioBackend();
+      final resolver = FakePreviewResolver();
+      final externalSearch = FakeExternalSearchService(
+        results: const [
+          Track(
+            trackId: 'itunes:1',
+            trackName: 'Aşkın Sen Koy',
+            trackArtist: 'Müslüm Gürses',
+            playlistGenre: 'iTunes',
+            durationMs: 240000,
+            isExternal: true,
+            previewUrl: 'https://audio.example/askin.m4a',
+            artworkUrl100: 'https://art.example/askin.jpg',
+          ),
+        ],
+      );
+      final container = await pumpMusicApp(
+        tester,
+        db: db,
+        settings: onboardedSettings,
+        catalog: const [],
+        backend: backend,
+        resolver: resolver,
+        externalSearch: externalSearch,
+      );
+
+      await tester.tap(find.text('Search'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Müslüm Gürses');
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+
+      expect(externalSearch.queries, ['Müslüm Gürses']);
+      expect(find.text('Outside catalog'), findsOneWidget);
+      expect(find.text('Aşkın Sen Koy'), findsOneWidget);
+      expect(find.text('Preview'), findsOneWidget);
+
+      await tester.tap(find.text('Aşkın Sen Koy'));
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      expect(find.text('Now Playing'), findsOneWidget);
+      expect(
+        find.textContaining('not used for recommendations'),
+        findsOneWidget,
+      );
+      expect(find.text('Like'), findsNothing);
+      expect(find.text('Skip'), findsNothing);
+      expect(find.text('Dislike'), findsNothing);
+      expect(container.read(playerProvider).status, PlaybackStatus.playing);
+      expect(container.read(playerProvider).track?.isExternal, isTrue);
+      expect(backend.loadedUrls, ['https://audio.example/askin.m4a']);
+      expect(resolver.requestedTrackIds, isEmpty);
+
+      backend.emitPosition(const Duration(milliseconds: 5000));
+      await tester.pump();
+      expect(container.read(playerProvider).positionMs, 5000);
+
+      await tester.ensureVisible(find.text('Replay'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Replay'));
+      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(backend.loadCount, 2);
+      expect(container.read(playerProvider).status, PlaybackStatus.playing);
+
+      backend.emitCompleted();
+      await tester.pump();
+      expect(container.read(playerProvider).status, PlaybackStatus.completed);
+      expect(await db.getListenEvents(), isEmpty);
+      expect(await db.select(db.likedTracks).get(), isEmpty);
+
+      await tester.pumpWidget(const SizedBox());
+      container.dispose();
+      await backend.dispose();
+      await db.close();
+    },
+  );
+
+  testWidgets('external results matching the catalog are still shown', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final backend = FakeAudioBackend();
+    final externalSearch = FakeExternalSearchService(
+      results: const [
+        Track(
+          trackId: 'itunes:99',
+          trackName: 'Test Song',
+          trackArtist: 'Test Artist',
+          playlistGenre: 'iTunes',
+          durationMs: 180000,
+          isExternal: true,
+          previewUrl: 'https://audio.example/duplicate.m4a',
+        ),
+      ],
+    );
+    final container = await pumpMusicApp(
+      tester,
+      db: db,
+      settings: onboardedSettings,
+      catalog: [sampleTrack],
+      backend: backend,
+      externalSearch: externalSearch,
+    );
+
+    await tester.tap(find.text('Search'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'test');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+
+    expect(find.text('In catalog'), findsOneWidget);
+    expect(find.text('Outside catalog'), findsOneWidget);
+    expect(find.text('Test Song'), findsNWidgets(2));
+    expect(find.text('Preview'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
     container.dispose();

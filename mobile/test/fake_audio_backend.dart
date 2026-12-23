@@ -12,6 +12,7 @@ class FakeAudioBackend implements AudioBackend {
   Duration? reportedDuration = const Duration(seconds: 30);
   bool failOnLoad = false;
   bool failOnPlay = false;
+  final Set<String> failingLoadUrls = <String>{};
   int loadCount = 0;
   int playCount = 0;
   int pauseCount = 0;
@@ -22,7 +23,7 @@ class FakeAudioBackend implements AudioBackend {
   Future<void> load(String url) async {
     loadCount++;
     loadedUrls.add(url);
-    if (failOnLoad) {
+    if (failOnLoad || failingLoadUrls.contains(url)) {
       throw StateError('load failed');
     }
   }

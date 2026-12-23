@@ -87,8 +87,10 @@ class NowPlayingScreen extends ConsumerWidget {
     final player = ref.read(playerProvider.notifier);
     final track = state.track;
     final theme = Theme.of(context);
+    final isExternal = track?.isExternal ?? false;
     final canLike =
         track != null &&
+        !track.isExternal &&
         !state.isBusy &&
         state.status != PlaybackStatus.error &&
         state.status != PlaybackStatus.idle;
@@ -212,6 +214,16 @@ class NowPlayingScreen extends ConsumerWidget {
                           style: theme.textTheme.bodyMedium,
                           textAlign: TextAlign.center,
                         ),
+                      if (isExternal) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          'External preview only - not used for recommendations',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                      ],
                       const SizedBox(height: 10),
                       ClipRRect(
                         borderRadius: BorderRadius.circular(999),
@@ -263,34 +275,39 @@ class NowPlayingScreen extends ConsumerWidget {
                         ),
                       const SizedBox(height: 14),
                       Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        mainAxisAlignment: isExternal
+                            ? MainAxisAlignment.center
+                            : MainAxisAlignment.spaceEvenly,
                         children: [
-                          _ActionButton(
-                            icon: state.liked
-                                ? Icons.favorite_rounded
-                                : Icons.favorite_border_rounded,
-                            label: state.liked ? 'Liked' : 'Like',
-                            highlighted: state.liked,
-                            onTap: canLike
-                                ? () =>
-                                      unawaited(_run(context, player.toggleLike))
-                                : null,
-                          ),
-                          _ActionButton(
-                            icon: Icons.skip_next_rounded,
-                            label: 'Skip',
-                            onTap: state.canFinalize
-                                ? () => unawaited(_run(context, player.skip))
-                                : null,
-                          ),
-                          _ActionButton(
-                            icon: Icons.thumb_down_alt_rounded,
-                            label: 'Dislike',
-                            onTap: state.canFinalize
-                                ? () =>
-                                      unawaited(_run(context, player.dislike))
-                                : null,
-                          ),
+                          if (!isExternal) ...[
+                            _ActionButton(
+                              icon: state.liked
+                                  ? Icons.favorite_rounded
+                                  : Icons.favorite_border_rounded,
+                              label: state.liked ? 'Liked' : 'Like',
+                              highlighted: state.liked,
+                              onTap: canLike
+                                  ? () => unawaited(
+                                      _run(context, player.toggleLike),
+                                    )
+                                  : null,
+                            ),
+                            _ActionButton(
+                              icon: Icons.skip_next_rounded,
+                              label: 'Skip',
+                              onTap: state.canFinalize
+                                  ? () => unawaited(_run(context, player.skip))
+                                  : null,
+                            ),
+                            _ActionButton(
+                              icon: Icons.thumb_down_alt_rounded,
+                              label: 'Dislike',
+                              onTap: state.canFinalize
+                                  ? () =>
+                                        unawaited(_run(context, player.dislike))
+                                  : null,
+                            ),
+                          ],
                           _ActionButton(
                             icon: Icons.replay_rounded,
                             label: 'Replay',
