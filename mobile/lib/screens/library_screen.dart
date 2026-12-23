@@ -142,8 +142,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
         return ListView.builder(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
           itemCount: events.length,
-          itemBuilder: (context, index) =>
-              _HistoryTile(event: events[index]),
+          itemBuilder: (context, index) => _HistoryTile(event: events[index]),
         );
       },
     );
@@ -338,7 +337,11 @@ class _HistoryTile extends ConsumerWidget {
     final theme = Theme.of(context);
     final lookup = ref.watch(trackLookupProvider(event.trackId));
     final track = lookup.asData?.value;
-    final title = track?.trackName ?? event.trackId;
+    final isLoading = lookup.isLoading && track == null;
+    final isUnknown = !isLoading && track == null;
+    final title = isLoading
+        ? 'Loading track...'
+        : track?.trackName ?? 'Unknown track';
     final artistPrefix = track == null ? '' : '${track.trackArtist} • ';
     final percent = (event.completionRatio * 100).round();
     return Card(
@@ -375,6 +378,18 @@ class _HistoryTile extends ConsumerWidget {
                       color: theme.colorScheme.onSurface,
                     ),
                   ),
+                  if (isUnknown) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      event.trackId,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontSize: 11,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 3),
                   Text(
                     '$artistPrefix${_actionLabel(event.action)} • '

@@ -32,6 +32,9 @@ class _FakeApiClient extends ApiClient {
   Completer<SimilarExternalResponse>? similarCompleter;
   int similarCalls = 0;
   Map<String, dynamic>? lastSimilarPayload;
+  Completer<Track>? getTrackCompleter;
+  int getTrackCalls = 0;
+  final List<String> getTrackRequestedIds = [];
 
   @override
   Future<SimilarExternalResponse> similarExternal({
@@ -88,6 +91,12 @@ class _FakeApiClient extends ApiClient {
 
   @override
   Future<Track> getTrack(String trackId) async {
+    getTrackCalls++;
+    getTrackRequestedIds.add(trackId);
+    final completer = getTrackCompleter;
+    if (completer != null) {
+      return completer.future;
+    }
     return catalog.firstWhere(
       (track) => track.trackId == trackId,
       orElse: () => throw const ApiException('Track not found'),
@@ -117,6 +126,27 @@ const AppSettings onboardedSettings = AppSettings(
   userId: 'user-1',
 );
 
+Future<void> _insertHistoryEvent(
+  AppDatabase db, {
+  required String trackId,
+  String eventId = 'history-event-1',
+}) {
+  return db.insertListenEvent(
+    ListenEventsCompanion.insert(
+      eventId: eventId,
+      userId: 'user-1',
+      trackId: trackId,
+      startedAt: '2026-12-23T10:00:00Z',
+      listenedMs: 3000,
+      durationMs: 30000,
+      completionRatio: 0.1,
+      action: 'skip',
+      source: 'library',
+      sessionId: 'ses-1',
+    ),
+  );
+}
+
 Future<ProviderContainer> pumpMusicApp(
   WidgetTester tester, {
   required AppDatabase db,
@@ -128,11 +158,13 @@ Future<ProviderContainer> pumpMusicApp(
   SimilarExternalResponse? similarResponse,
   ApiException? similarError,
   Completer<SimilarExternalResponse>? similarCompleter,
+  Completer<Track>? getTrackCompleter,
 }) async {
   final api = _FakeApiClient(catalog)
     ..similarResponse = similarResponse
     ..similarError = similarError
-    ..similarCompleter = similarCompleter;
+    ..similarCompleter = similarCompleter
+    ..getTrackCompleter = getTrackCompleter;
   final container = ProviderContainer(
     overrides: [
       databaseProvider.overrideWithValue(db),
@@ -459,6 +491,118 @@ void main() {
     await db.close();
   });
 
+  testWidgets('history rows show track name for known ids', (tester) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final backend = FakeAudioBackend();
+    await _insertHistoryEvent(db, trackId: sampleTrack.trackId);
+    final container = await pumpMusicApp(
+      tester,
+      db: db,
+      settings: onboardedSettings,
+      catalog: [sampleTrack],
+      backend: backend,
+    );
+
+    await tester.tap(find.text('Library'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+
+    final api = container.read(apiClientProvider) as _FakeApiClient;
+    expect(api.getTrackCalls, 1);
+    expect(api.getTrackRequestedIds, ['track-1']);
+    expect(find.text('Test Song'), findsOneWidget);
+    expect(find.textContaining('Test Artist'), findsOneWidget);
+    expect(find.text('Unknown track'), findsNothing);
+    expect(find.text('track-1'), findsNothing);
+
+    await tester.tap(find.text('Liked'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+    expect(api.getTrackCalls, 1);
+
+    await tester.pumpWidget(const SizedBox());
+    container.dispose();
+    await backend.dispose();
+    await tester.pump(const Duration(milliseconds: 1));
+    await db.close();
+  });
+
+  testWidgets('history rows show a loading placeholder while lookup runs', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final backend = FakeAudioBackend();
+    await _insertHistoryEvent(db, trackId: sampleTrack.trackId);
+    final completer = Completer<Track>();
+    final container = await pumpMusicApp(
+      tester,
+      db: db,
+      settings: onboardedSettings,
+      catalog: [sampleTrack],
+      backend: backend,
+      getTrackCompleter: completer,
+    );
+
+    await tester.tap(find.text('Library'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+
+    final api = container.read(apiClientProvider) as _FakeApiClient;
+    expect(api.getTrackCalls, 1);
+    expect(find.text('Loading track...'), findsOneWidget);
+    expect(find.text('track-1'), findsNothing);
+    expect(find.text('Unknown track'), findsNothing);
+    expect(find.text('Test Song'), findsNothing);
+
+    completer.complete(sampleTrack);
+    await tester.pumpAndSettle();
+    expect(find.text('Test Song'), findsOneWidget);
+    expect(find.text('Loading track...'), findsNothing);
+    expect(api.getTrackCalls, 1);
+
+    await tester.pumpWidget(const SizedBox());
+    container.dispose();
+    await backend.dispose();
+    await tester.pump(const Duration(milliseconds: 1));
+    await db.close();
+  });
+
+  testWidgets('history rows fall back to Unknown track for unknown ids', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    final backend = FakeAudioBackend();
+    await _insertHistoryEvent(db, trackId: 'legacy-track-id');
+    final container = await pumpMusicApp(
+      tester,
+      db: db,
+      settings: onboardedSettings,
+      catalog: [sampleTrack],
+      backend: backend,
+    );
+
+    await tester.tap(find.text('Library'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+
+    final api = container.read(apiClientProvider) as _FakeApiClient;
+    expect(api.getTrackRequestedIds, ['legacy-track-id']);
+    expect(find.text('Unknown track'), findsOneWidget);
+    expect(find.text('legacy-track-id'), findsOneWidget);
+    expect(find.textContaining('Skip'), findsOneWidget);
+    expect(find.text('Loading track...'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+    container.dispose();
+    await backend.dispose();
+    await tester.pump(const Duration(milliseconds: 1));
+    await db.close();
+  });
+
   testWidgets('liked and skipped tracks persist in history after restart', (
     tester,
   ) async {
@@ -744,79 +888,85 @@ void main() {
     },
   );
 
-  testWidgets('more like this shows an error, retries and shows genre-only hint', (
-    tester,
-  ) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    final backend = FakeAudioBackend();
-    final externalSearch = FakeExternalSearchService(
-      results: const [
-        Track(
-          trackId: 'itunes:9',
-          trackName: 'Fallback Song',
-          trackArtist: 'Fallback Artist',
-          playlistGenre: 'iTunes',
-          durationMs: 200000,
-          isExternal: true,
-          previewUrl: 'https://audio.example/fallback.m4a',
-          primaryGenre: 'Rock',
+  testWidgets(
+    'more like this shows an error, retries and shows genre-only hint',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final backend = FakeAudioBackend();
+      final externalSearch = FakeExternalSearchService(
+        results: const [
+          Track(
+            trackId: 'itunes:9',
+            trackName: 'Fallback Song',
+            trackArtist: 'Fallback Artist',
+            playlistGenre: 'iTunes',
+            durationMs: 200000,
+            isExternal: true,
+            previewUrl: 'https://audio.example/fallback.m4a',
+            primaryGenre: 'Rock',
+          ),
+        ],
+      );
+      final container = await pumpMusicApp(
+        tester,
+        db: db,
+        settings: onboardedSettings,
+        catalog: [sampleTrack],
+        backend: backend,
+        externalSearch: externalSearch,
+        similarError: const ApiException(
+          'Backend rejected the request (HTTP 422)',
         ),
-      ],
-    );
-    final container = await pumpMusicApp(
-      tester,
-      db: db,
-      settings: onboardedSettings,
-      catalog: [sampleTrack],
-      backend: backend,
-      externalSearch: externalSearch,
-      similarError: const ApiException('Backend rejected the request (HTTP 422)'),
-    );
-    final api = container.read(apiClientProvider) as _FakeApiClient;
+      );
+      final api = container.read(apiClientProvider) as _FakeApiClient;
 
-    await tester.tap(find.text('Search'));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'Fallback');
-    await tester.pump(const Duration(milliseconds: 400));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Fallback Song'));
-    await tester.pump();
-    await tester.pumpAndSettle();
+      await tester.tap(find.text('Search'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Fallback');
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Fallback Song'));
+      await tester.pump();
+      await tester.pumpAndSettle();
 
-    await tester.ensureVisible(find.text('More like this'));
-    await tester.tap(find.text('More like this'));
-    await tester.pumpAndSettle();
-    expect(find.text('Backend rejected the request (HTTP 422)'), findsOneWidget);
-    expect(find.text('Retry'), findsOneWidget);
-    expect(api.similarCalls, 1);
+      await tester.ensureVisible(find.text('More like this'));
+      await tester.tap(find.text('More like this'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Backend rejected the request (HTTP 422)'),
+        findsOneWidget,
+      );
+      expect(find.text('Retry'), findsOneWidget);
+      expect(api.similarCalls, 1);
 
-    api.similarError = null;
-    api.similarResponse = const SimilarExternalResponse(
-      modelVersion: 'v1.0',
-      mode: 'genre_only',
-      recommendations: [
-        Recommendation(
-          trackId: 'track-1',
-          trackName: 'Test Song',
-          trackArtist: 'Test Artist',
-          playlistGenre: 'pop',
-          score: 0.7,
-          explore: false,
-        ),
-      ],
-    );
-    await tester.ensureVisible(find.text('Retry'));
-    await tester.tap(find.text('Retry'));
-    await tester.pumpAndSettle();
+      api.similarError = null;
+      api.similarResponse = const SimilarExternalResponse(
+        modelVersion: 'v1.0',
+        mode: 'genre_only',
+        recommendations: [
+          Recommendation(
+            trackId: 'track-1',
+            trackName: 'Test Song',
+            trackArtist: 'Test Artist',
+            playlistGenre: 'pop',
+            score: 0.7,
+            explore: false,
+          ),
+        ],
+      );
+      await tester.ensureVisible(find.text('Retry'));
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
 
-    expect(api.similarCalls, 2);
-    expect(find.text('Approximate result (genre only)'), findsOneWidget);
-    expect(find.text('Test Song'), findsOneWidget);
-    expect(await db.getListenEvents(), isEmpty);
+      expect(api.similarCalls, 2);
+      expect(find.text('Approximate result (genre only)'), findsOneWidget);
+      expect(find.text('Test Song'), findsOneWidget);
+      expect(await db.getListenEvents(), isEmpty);
 
-    await tester.pumpWidget(const SizedBox());
-    container.dispose();
-    await backend.dispose();
-    await db.close();
-  });
+      await tester.pumpWidget(const SizedBox());
+      container.dispose();
+      await backend.dispose();
+      await db.close();
+    },
+  );
 }

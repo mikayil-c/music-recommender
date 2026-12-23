@@ -398,7 +398,10 @@ final apiClientProvider = Provider<ApiClient>((ref) {
 });
 
 /// Look up track metadata through the backend, returning null when offline.
-final trackLookupProvider = FutureProvider.autoDispose.family<Track?, String>((
+///
+/// Results are cached in memory for the app session, so rebuilding or
+/// scrolling history rows does not repeat the lookup for the same track id.
+final trackLookupProvider = FutureProvider.family<Track?, String>((
   ref,
   trackId,
 ) async {
