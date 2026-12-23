@@ -90,6 +90,10 @@ Selected variant V4 on the confirmation half: mean overlap@20 1.72 / 20 (8.60%),
 
 - Small sample: 50 seeds per half (100 total) and only 20 items
   per ranking list; differences of a few percentage points are noisy.
+- **Only Deezer MP3 previews were used.** All sampled tracks were
+  strict-matched on Deezer and analyzed from Deezer preview URLs (signed
+  MP3 streams); no iTunes m4a previews were tested, so this validation
+  does not measure iTunes m4a preview quality or behavior.
 - The sample is restricted to catalog tracks with a strict Deezer match and
   successful preview analysis, so it may differ from the full catalog or from
   external tracks that lack a preview.
