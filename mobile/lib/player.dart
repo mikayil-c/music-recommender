@@ -151,6 +151,7 @@ class PlayerState {
   /// Whether controls that finalize the current listen may run.
   bool get canFinalize =>
       !eventRecorded &&
+      track?.isExternal != true &&
       startedAt != null &&
       sessionId != null &&
       (status == PlaybackStatus.playing || status == PlaybackStatus.paused);
@@ -293,11 +294,17 @@ class PlayerController extends Notifier<PlayerState> {
       return;
     }
     final started = _now();
+    if (state.track!.isExternal) {
+      state = state.copyWith(
+        status: PlaybackStatus.playing,
+        startedAt: started,
+      );
+      _completePendingStart();
+      return;
+    }
     final String sessionId;
     try {
-      sessionId = await ref
-          .read(databaseProvider)
-          .sessionIdForStart(started);
+      sessionId = await ref.read(databaseProvider).sessionIdForStart(started);
     } catch (_) {
       if (state.status == PlaybackStatus.loading) {
         state = state.copyWith(
@@ -324,6 +331,21 @@ class PlayerController extends Notifier<PlayerState> {
   }
 
   Future<void> _handleCompleted() async {
+    if (state.track?.isExternal == true) {
+      if (state.status != PlaybackStatus.playing &&
+          state.status != PlaybackStatus.paused) {
+        return;
+      }
+      final duration = state.durationMs > 0
+          ? state.durationMs
+          : fallbackPreviewDurationMs;
+      state = state.copyWith(
+        status: PlaybackStatus.completed,
+        positionMs: duration,
+        durationMs: duration,
+      );
+      return;
+    }
     if (!state.canFinalize) {
       return;
     }
@@ -364,27 +386,31 @@ class PlayerController extends Notifier<PlayerState> {
       return;
     }
     final bool liked;
-    try {
-      liked = await ref.read(databaseProvider).isTrackLiked(track.trackId);
-    } catch (_) {
-      if (requestId != _requestId) {
+    if (track.isExternal) {
+      liked = false;
+    } else {
+      try {
+        liked = await ref.read(databaseProvider).isTrackLiked(track.trackId);
+      } catch (_) {
+        if (requestId != _requestId) {
+          return;
+        }
+        state = PlayerState(
+          track: track,
+          source: source,
+          startedAt: null,
+          positionMs: 0,
+          durationMs: 0,
+          status: PlaybackStatus.error,
+          eventRecorded: false,
+          liked: false,
+          pendingAction: null,
+          sessionId: null,
+          preview: null,
+          errorMessage: 'Could not start playback',
+        );
         return;
       }
-      state = PlayerState(
-        track: track,
-        source: source,
-        startedAt: null,
-        positionMs: 0,
-        durationMs: 0,
-        status: PlaybackStatus.error,
-        eventRecorded: false,
-        liked: false,
-        pendingAction: null,
-        sessionId: null,
-        preview: null,
-        errorMessage: 'Could not start playback',
-      );
-      return;
     }
     if (requestId != _requestId) {
       return;
@@ -418,9 +444,25 @@ class PlayerController extends Notifier<PlayerState> {
     );
   }
 
+  Future<PreviewInfo> _resolvePreview(Track track) async {
+    if (!track.isExternal) {
+      return ref.read(previewResolverProvider).resolve(track);
+    }
+    final previewUrl = track.previewUrl?.trim() ?? '';
+    if (previewUrl.isEmpty) {
+      throw const PreviewNotFound();
+    }
+    return PreviewInfo(
+      trackName: track.trackName,
+      artistName: track.trackArtist,
+      previewUrl: previewUrl,
+      artworkUrl100: track.artworkUrl100,
+    );
+  }
+
   Future<void> _resolveAndStart(Track track, int requestId) async {
     try {
-      final preview = await ref.read(previewResolverProvider).resolve(track);
+      final preview = await _resolvePreview(track);
       if (requestId != _requestId) {
         return;
       }
@@ -434,8 +476,7 @@ class PlayerController extends Notifier<PlayerState> {
         return;
       }
       final reported = _backend.duration;
-      final durationMs =
-          reported != null && reported.inMilliseconds > 0
+      final durationMs = reported != null && reported.inMilliseconds > 0
           ? reported.inMilliseconds
           : fallbackPreviewDurationMs;
       state = state.copyWith(
@@ -535,7 +576,7 @@ class PlayerController extends Notifier<PlayerState> {
   /// Dislike the current track, remove it from liked tracks and record it.
   Future<void> dislike() async {
     final track = state.track;
-    if (track == null) {
+    if (track == null || track.isExternal) {
       return;
     }
     final db = ref.read(databaseProvider);
@@ -562,7 +603,7 @@ class PlayerController extends Notifier<PlayerState> {
   /// Toggle the liked state of the current track.
   Future<void> toggleLike() async {
     final track = state.track;
-    if (track == null) {
+    if (track == null || track.isExternal) {
       return;
     }
     final db = ref.read(databaseProvider);
@@ -638,6 +679,15 @@ class PlayerController extends Notifier<PlayerState> {
 
   /// Save a partial listen when the app is paused or closed.
   Future<void> savePartialOnPause() async {
+    if (state.track?.isExternal == true) {
+      if (state.status == PlaybackStatus.playing) {
+        await _pauseAudio();
+        if (state.status == PlaybackStatus.playing) {
+          state = state.copyWith(status: PlaybackStatus.paused);
+        }
+      }
+      return;
+    }
     if (!state.canFinalize) {
       return;
     }
@@ -667,7 +717,10 @@ class PlayerController extends Notifier<PlayerState> {
     final track = current.track;
     final startedAt = current.startedAt;
     final sessionId = current.sessionId;
-    if (track == null || startedAt == null || sessionId == null) {
+    if (track == null ||
+        track.isExternal ||
+        startedAt == null ||
+        sessionId == null) {
       return;
     }
     final duration = current.durationMs > 0

@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:music_recommender/api.dart';
 import 'package:music_recommender/db.dart';
+import 'package:music_recommender/external_search.dart';
 import 'package:music_recommender/main.dart';
 import 'package:music_recommender/player.dart';
 import 'package:music_recommender/preview.dart';
@@ -16,6 +17,7 @@ import 'package:music_recommender/screens/home_screen.dart';
 import 'package:music_recommender/screens/settings_screen.dart';
 
 import 'fake_audio_backend.dart';
+import 'fake_external_search.dart';
 import 'fake_preview_resolver.dart';
 
 const AppSettings testSettings = AppSettings(
@@ -167,6 +169,7 @@ Future<ProviderContainer> pumpApp(
       apiClientProvider.overrideWithValue(api),
       audioBackendProvider.overrideWithValue(FakeAudioBackend()),
       previewResolverProvider.overrideWithValue(FakePreviewResolver()),
+      externalSearchProvider.overrideWithValue(FakeExternalSearchService()),
       if (clock != null) clockProvider.overrideWithValue(clock),
       ...overrides,
     ],
@@ -691,7 +694,10 @@ void main() {
     expect(generalCalls, hasLength(1));
     expect(generalCalls.single.seed, isNotNull);
     expect(generalCalls.single.seed, inInclusiveRange(1, maxRecommendSeed));
-    expect(generalCalls.single.seed, isNot(api.callsFor('context').single.seed));
+    expect(
+      generalCalls.single.seed,
+      isNot(api.callsFor('context').single.seed),
+    );
 
     await disposeApp(tester, db, container);
   });

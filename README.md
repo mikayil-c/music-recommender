@@ -95,12 +95,15 @@ and track/browse lookups send only a query string or track id. The backend build
 profile in memory for that single request, returns recommendations and discards the
 events. It never logs, caches or writes request data to disk (covered by
 `test_backend_is_stateless_and_writes_no_files`); the only files it reads are the read-only
-model artifacts in `data/`. To play a track, the app separately sends only the song title
-and artist to Apple's iTunes Search API; no user id, listening history, liked tracks or
-settings are sent to Apple. The returned preview URL stays in memory for the app session
-and audio is streamed from Apple's CDN — nothing is downloaded to or stored on the device.
-The local development server uses plain HTTP and open CORS — put it behind HTTPS and
-restrict origins before exposing it outside local development.
+model artifacts in `data/`. To play a catalog track, the app separately sends only the song
+title and artist to Apple's iTunes Search API. Search also sends the query to the iTunes
+Search API (with Deezer Search as a fallback) to find tracks outside the catalog; external
+results can be previewed but stay out of listening history, likes and recommendations. No
+user id, listening history, liked tracks or settings are sent to Apple or Deezer. Preview
+URLs stay in memory for the app session and audio is streamed from the provider's CDN —
+nothing is downloaded to or stored on the device. The local development server uses plain
+HTTP and open CORS — put it behind HTTPS and restrict origins before exposing it outside
+local development.
 
 ## Design decisions
 
@@ -124,6 +127,10 @@ restrict origins before exposing it outside local development.
   no cleanup jobs) and leaves the server nothing to leak or lose. The cost is a larger
   request payload and repeated feature computation per request, which the measured
   ~170 ms latency covers for local/demo use.
+- **Why external tracks are preview-only.** Tracks found through external search have no
+  catalog audio features, so the recommender cannot score or recall them reliably. They
+  can be searched and played for convenience, but are not stored as listening events or
+  likes and never enter the recommendation pipeline.
 - **Why simulated data.** The Kaggle dataset has no listening history, so the project
   ships a simulator with hidden personas, time-of-day targets and realistic
   completion/skip behaviour. This makes the whole pipeline reproducible end to end, but

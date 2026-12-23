@@ -13,6 +13,9 @@ class Track {
     required this.durationMs,
     this.trackPopularity = 0,
     this.playlistSubgenre = '',
+    this.isExternal = false,
+    this.previewUrl,
+    this.artworkUrl100,
   });
 
   factory Track.fromJson(Map<String, dynamic> json) {
@@ -34,6 +37,18 @@ class Track {
   final int durationMs;
   final int trackPopularity;
   final String playlistSubgenre;
+
+  /// Whether this track comes from an external preview search provider.
+  ///
+  /// External tracks can be searched and played, but are excluded from
+  /// listening history, likes and recommendations.
+  final bool isExternal;
+
+  /// Direct 30-second preview URL for external tracks.
+  final String? previewUrl;
+
+  /// Cover artwork URL returned by the external search provider.
+  final String? artworkUrl100;
 }
 
 /// One recommended track returned by `POST /recommend`.

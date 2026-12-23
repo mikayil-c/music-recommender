@@ -260,24 +260,27 @@ void main() {
     expect(replay.sessionId, play.sessionId);
   });
 
-  test('replay while playing finalizes the unfinished listen as skip', () async {
-    await harness.player.play(testTrack);
-    harness.backend.emitPosition(const Duration(milliseconds: 4000));
-    harness.now = harness.now.add(const Duration(seconds: 1));
-    await harness.player.replay();
+  test(
+    'replay while playing finalizes the unfinished listen as skip',
+    () async {
+      await harness.player.play(testTrack);
+      harness.backend.emitPosition(const Duration(milliseconds: 4000));
+      harness.now = harness.now.add(const Duration(seconds: 1));
+      await harness.player.replay();
 
-    final events = await harness.db.getListenEvents();
-    expect(events, hasLength(1));
-    expect(events.single.action, 'skip');
-    expect(events.single.listenedMs, 4000);
-    expect(events.single.completionRatio, closeTo(4000 / 30000, 1e-9));
-    expect(harness.state.pendingAction, 'replay');
-    expect(harness.state.status, PlaybackStatus.playing);
+      final events = await harness.db.getListenEvents();
+      expect(events, hasLength(1));
+      expect(events.single.action, 'skip');
+      expect(events.single.listenedMs, 4000);
+      expect(events.single.completionRatio, closeTo(4000 / 30000, 1e-9));
+      expect(harness.state.pendingAction, 'replay');
+      expect(harness.state.status, PlaybackStatus.playing);
 
-    harness.backend.emitCompleted();
-    final afterReplay = await harness.waitForEvents(2);
-    expect(afterReplay.first.action, 'replay');
-  });
+      harness.backend.emitCompleted();
+      final afterReplay = await harness.waitForEvents(2);
+      expect(afterReplay.first.action, 'replay');
+    },
+  );
 
   test('app pause pauses audio and saves one partial-listen event', () async {
     await harness.player.play(testTrack);
@@ -349,6 +352,99 @@ void main() {
     expect(harness.state.status, PlaybackStatus.playing);
   });
 
+  test('external track plays direct preview and records no events', () async {
+    const externalTrack = Track(
+      trackId: 'itunes:1',
+      trackName: 'Aşkın Sen Koy',
+      trackArtist: 'Müslüm Gürses',
+      playlistGenre: 'iTunes',
+      durationMs: 241000,
+      isExternal: true,
+      previewUrl: 'https://audio.example/external.m4a',
+      artworkUrl100: 'https://art.example/external.jpg',
+    );
+
+    await harness.player.play(externalTrack, source: 'search');
+
+    expect(harness.state.status, PlaybackStatus.playing);
+    expect(harness.state.track?.isExternal, isTrue);
+    expect(harness.state.canFinalize, isFalse);
+    expect(
+      harness.state.preview?.previewUrl,
+      'https://audio.example/external.m4a',
+    );
+    expect(
+      harness.state.preview?.artworkUrl100,
+      'https://art.example/external.jpg',
+    );
+    expect(harness.backend.loadedUrls, ['https://audio.example/external.m4a']);
+    expect(harness.resolver.requestedTrackIds, isEmpty);
+
+    harness.backend.emitPosition(const Duration(milliseconds: 5000));
+    expect(harness.state.positionMs, 5000);
+    expect(harness.state.progress, closeTo(5000 / 30000, 1e-9));
+
+    await harness.player.toggleLike();
+    await harness.player.dislike();
+    expect(harness.state.liked, isFalse);
+    expect(await harness.db.getListenEvents(), isEmpty);
+    expect(await harness.db.select(harness.db.likedTracks).get(), isEmpty);
+
+    harness.backend.emitCompleted();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(harness.state.status, PlaybackStatus.completed);
+    expect(harness.state.positionMs, 30000);
+    expect(await harness.db.getListenEvents(), isEmpty);
+
+    await harness.player.replay();
+    expect(harness.state.status, PlaybackStatus.playing);
+    expect(harness.state.pendingAction, 'replay');
+    expect(harness.backend.loadCount, 2);
+    harness.backend.emitCompleted();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(harness.state.status, PlaybackStatus.completed);
+    expect(await harness.db.getListenEvents(), isEmpty);
+  });
+
+  test('external track without a preview URL shows an error', () async {
+    const externalTrack = Track(
+      trackId: 'itunes:2',
+      trackName: 'No Preview',
+      trackArtist: 'Artist',
+      playlistGenre: 'iTunes',
+      durationMs: 180000,
+      isExternal: true,
+    );
+
+    await harness.player.play(externalTrack);
+
+    expect(harness.state.status, PlaybackStatus.error);
+    expect(harness.state.errorMessage, 'Preview not available for this track');
+    expect(harness.backend.loadCount, 0);
+    expect(harness.resolver.requestedTrackIds, isEmpty);
+    expect(await harness.db.getListenEvents(), isEmpty);
+  });
+
+  test('app pause pauses external playback without an event', () async {
+    const externalTrack = Track(
+      trackId: 'itunes:3',
+      trackName: 'Nilüfer',
+      trackArtist: 'Müslüm Gürses',
+      playlistGenre: 'iTunes',
+      durationMs: 235000,
+      isExternal: true,
+      previewUrl: 'https://audio.example/nilufer.m4a',
+    );
+    await harness.player.play(externalTrack);
+    harness.backend.emitPosition(const Duration(milliseconds: 5000));
+
+    await harness.player.savePartialOnPause();
+
+    expect(harness.state.status, PlaybackStatus.paused);
+    expect(harness.state.eventRecorded, isFalse);
+    expect(await harness.db.getListenEvents(), isEmpty);
+  });
+
   test('load failure shows an error and writes no event', () async {
     harness.backend.failOnLoad = true;
     await harness.player.play(testTrack);
@@ -368,10 +464,7 @@ void main() {
     await harness.player.play(testTrack);
 
     expect(harness.state.status, PlaybackStatus.error);
-    expect(
-      harness.state.errorMessage,
-      'Preview not available for this track',
-    );
+    expect(harness.state.errorMessage, 'Preview not available for this track');
     expect(harness.backend.loadCount, 0);
     expect(harness.state.eventRecorded, isFalse);
     await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -385,10 +478,7 @@ void main() {
     await harness.player.play(testTrack);
 
     expect(harness.state.status, PlaybackStatus.error);
-    expect(
-      harness.state.errorMessage,
-      'Cannot reach the preview service',
-    );
+    expect(harness.state.errorMessage, 'Cannot reach the preview service');
     expect(harness.backend.loadCount, 0);
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(await harness.db.getListenEvents(), isEmpty);
