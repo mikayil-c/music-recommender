@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import 'db.dart';
 import 'player.dart';
 import 'screens/home_screen.dart';
+import 'screens/catalog_screen.dart';
 import 'screens/library_screen.dart';
 import 'screens/now_playing_screen.dart';
 import 'screens/onboarding_screen.dart';
@@ -128,6 +129,14 @@ class _MusicAppState extends ConsumerState<MusicApp>
             StatefulShellBranch(
               routes: [
                 GoRoute(
+                  path: '/catalog',
+                  builder: (context, state) => const CatalogScreen(),
+                ),
+              ],
+            ),
+            StatefulShellBranch(
+              routes: [
+                GoRoute(
                   path: '/library',
                   builder: (context, state) => const LibraryScreen(),
                 ),
@@ -213,6 +222,11 @@ class AppShell extends StatelessWidget {
                 icon: Icon(Icons.search),
                 selectedIcon: Icon(Icons.search),
                 label: 'Search',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.album_outlined),
+                selectedIcon: Icon(Icons.album),
+                label: 'Browse',
               ),
               NavigationDestination(
                 icon: Icon(Icons.library_music_outlined),

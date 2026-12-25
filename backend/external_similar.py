@@ -22,9 +22,6 @@ MAX_PREVIEW_BYTES = 3 * 1024 * 1024
 RECCOBEATS_ANALYSIS_URL = "https://api.reccobeats.com/v1/analysis/audio-features"
 MAX_RETRY_AFTER_SECONDS = 5.0
 
-# Final allowlist verified live on 2026-12-23: iTunes preview URLs were served
-# by audio-ssl.itunes.apple.com and Deezer preview URLs by
-# cdnt-preview.dzcdn.net (matching cdn*-preview*.dzcdn.net).
 APPLE_PREVIEW_HOSTS = frozenset({"audio-ssl.itunes.apple.com"})
 DEEZER_PREVIEW_HOST_PATTERN = re.compile(
     r"^cdn[a-z0-9-]*-preview[a-z0-9-]*\.dzcdn\.net$"
@@ -49,14 +46,14 @@ class AnalysisError(RuntimeError):
 
 @dataclass(frozen=True)
 class PreviewAudio:
-    """In-memory audio bytes downloaded for one analysis request."""
+    """In-memory audio bytes downloaded."""
 
     data: bytes
     content_type: str
 
 
 def validate_preview_url(url: str) -> str:
-    """Validate an external preview URL against the host allowlist and SSRF rules."""
+    """Validate an external preview URL."""
     if not isinstance(url, str) or not url or url != url.strip():
         raise PreviewUrlError("Invalid preview URL")
     parsed = urlparse(url)
@@ -148,13 +145,12 @@ class PreviewFetcher:
         return PreviewAudio(data=data, content_type=content_type)
 
     def close(self) -> None:
-        """Close the owned HTTP client, if any."""
         if self._owns_client:
             self._client.close()
 
 
 def parse_audio_features(payload: Any) -> dict[str, float]:
-    """Validate the ReccoBeats analysis response fields used by similarity."""
+    """Validate the ReccoBeats analysis."""
     if not isinstance(payload, dict):
         raise AnalysisError("Audio analysis returned an invalid response")
     features: dict[str, float] = {}
@@ -170,7 +166,6 @@ def parse_audio_features(payload: Any) -> dict[str, float]:
 
 
 def retry_after_seconds(response: httpx.Response) -> float:
-    """Honor Retry-After or ReccoBeats' retry message, capped at 5 seconds."""
     delay = 1.0
     header = response.headers.get("Retry-After")
     if header:
@@ -189,7 +184,7 @@ def retry_after_seconds(response: httpx.Response) -> float:
 
 
 class ReccoBeatsAnalyzer:
-    """Analyze preview audio with ReccoBeats, retrying HTTP 429 once."""
+    """Analyze preview audio with ReccoBeats, retrying HTTP 429."""
 
     def __init__(
         self,
@@ -252,6 +247,5 @@ class ReccoBeatsAnalyzer:
         return parse_audio_features(payload)
 
     def close(self) -> None:
-        """Close the owned HTTP client, if any."""
         if self._owns_client:
             self._client.close()

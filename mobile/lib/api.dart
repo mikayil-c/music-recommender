@@ -258,11 +258,21 @@ class ApiClient {
   final Dio _dio;
 
   /// Search tracks by name or artist, ordered by popularity on the server.
-  Future<List<Track>> searchTracks(String query, {int limit = 20}) async {
+  Future<List<Track>> searchTracks(
+    String query, {
+    int limit = 20,
+    int offset = 0,
+    String? genre,
+  }) async {
     try {
       final response = await _dio.get<List<dynamic>>(
         '/tracks/search',
-        queryParameters: {'q': query, 'limit': limit},
+        queryParameters: {
+          'q': query,
+          'limit': limit,
+          'offset': offset,
+          if (genre != null && genre != 'All') 'genre': genre,
+        },
       );
       final rows = response.data ?? const [];
       return rows

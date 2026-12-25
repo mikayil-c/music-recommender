@@ -1,4 +1,4 @@
-"""Stateless FastAPI backend for the context-aware music recommender.
+"""Stateless FastAPI backend for the recommender.
 
 Run from the repository root with `uvicorn backend.main:app --reload`.
 The server loads the processed catalog and ranker at startup and keeps them
@@ -62,7 +62,7 @@ EVENT_COLUMNS = [
 
 
 class Event(BaseModel):
-    """One listening event following the PLAN section 6 schema."""
+    """One listening event."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -339,7 +339,9 @@ def create_app(
     def search_tracks(
         request: Request,
         q: str = Query(default="", max_length=MAX_QUERY_LENGTH),
+        genre: str | None = Query(default=None, max_length=MAX_GENRE_LENGTH),
         limit: int = Query(default=20, ge=1, le=MAX_LIMIT),
+        offset: int = Query(default=0, ge=0),
     ) -> list[dict]:
         """Case-insensitive substring search on track name or artist."""
         catalog: CatalogState = request.app.state.catalog
@@ -347,13 +349,16 @@ def create_app(
         mask = catalog.name_lower.str.contains(
             needle, regex=False, na=False
         ) | catalog.artist_lower.str.contains(needle, regex=False, na=False)
+        if genre:
+            mask &= catalog.tracks["playlist_genre"].str.casefold() == genre.casefold()
         matches = catalog.tracks.loc[mask].sort_values(
             ["track_popularity", "track_id"],
             ascending=[False, True],
             kind="mergesort",
         )
         return [
-            catalog.records[int(row)] for row in matches.index[:limit]
+            catalog.records[int(row)]
+            for row in matches.index[offset : offset + limit]
         ]
 
     @application.get("/tracks/{track_id}", response_model=TrackOut)

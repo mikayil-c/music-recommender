@@ -9,11 +9,11 @@ tracks, `data/track_vectors.npy`, `data/ranker.joblib`). Each request used 500 e
 requests were timed per user (20 total). Cold-start requests used 0 events and favorite
 genres `["pop", "rock"]` (10 requests).
 
-| Measurement | Median | p95 | Max |
-| --- | ---: | ---: | ---: |
-| `POST /recommend`, 500 events, in-process TestClient | 174.0 ms | 196.6 ms | 224.4 ms |
-| `POST /recommend`, 500 events, local uvicorn | 172.4 ms | 186.1 ms | 193.4 ms |
-| `POST /recommend`, cold start (0 events), local uvicorn | 33.1 ms | - | 35.2 ms |
+| Measurement                                             |   Median |      p95 |      Max |
+| ------------------------------------------------------- | -------: | -------: | -------: |
+| `POST /recommend`, 500 events, in-process TestClient    | 174.0 ms | 196.6 ms | 224.4 ms |
+| `POST /recommend`, 500 events, local uvicorn            | 172.4 ms | 186.1 ms | 193.4 ms |
+| `POST /recommend`, cold start (0 events), local uvicorn |  33.1 ms |        - |  35.2 ms |
 
 Startup: 1.3 s to load the catalog, vectors, index and ranker in process; 4.8 s for a
 fresh `uvicorn backend.main:app` process (including interpreter startup) until `/health`

@@ -332,10 +332,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
             ),
           ),
-          const SizedBox(height: 24),
-          Center(
-            child: Text('v0.9', style: theme.textTheme.bodySmall),
-          ),
         ],
       ),
     );

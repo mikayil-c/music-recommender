@@ -31,13 +31,11 @@ class RecommendationsView {
     required this.recommendations,
     required this.offline,
     required this.fetchedAt,
-    required this.modelVersion,
   });
 
   final List<Recommendation> recommendations;
   final bool offline;
   final String? fetchedAt;
-  final String? modelVersion;
 }
 
 /// Maximum seed accepted by the backend (`2**32 - 1`).
@@ -101,7 +99,9 @@ class RecommendationRefreshController extends Notifier<int> {
 ///
 /// When the backend is unreachable, the last cached list is returned with
 /// [RecommendationsView.offline] set instead.
-final recommendationsProvider = FutureProvider<RecommendationsView>((ref) async {
+final recommendationsProvider = FutureProvider<RecommendationsView>((
+  ref,
+) async {
   final settings = ref.watch(settingsProvider);
   final db = ref.watch(databaseProvider);
   final api = ref.watch(apiClientProvider);
@@ -133,7 +133,6 @@ final recommendationsProvider = FutureProvider<RecommendationsView>((ref) async 
       recommendations: response.recommendations,
       offline: false,
       fetchedAt: fetchedAt,
-      modelVersion: response.modelVersion,
     );
   } on ApiException {
     final cached = await db.getCachedRecommendations();
@@ -141,7 +140,6 @@ final recommendationsProvider = FutureProvider<RecommendationsView>((ref) async 
       recommendations: cached.map(Recommendation.fromCache).toList(),
       offline: true,
       fetchedAt: cached.isEmpty ? null : cached.first.fetchedAt,
-      modelVersion: cached.isEmpty ? null : cached.first.modelVersion,
     );
   }
 });
@@ -150,8 +148,9 @@ final recommendationsProvider = FutureProvider<RecommendationsView>((ref) async 
 ///
 /// The general list is not cached; when offline it resolves to an empty view
 /// so the offline banner stays attached to the cached context list.
-final generalRecommendationsProvider =
-    FutureProvider<RecommendationsView>((ref) async {
+final generalRecommendationsProvider = FutureProvider<RecommendationsView>((
+  ref,
+) async {
   final settings = ref.watch(settingsProvider);
   final db = ref.watch(databaseProvider);
   final api = ref.watch(apiClientProvider);
@@ -177,14 +176,12 @@ final generalRecommendationsProvider =
       recommendations: response.recommendations,
       offline: false,
       fetchedAt: localIso8601(now),
-      modelVersion: response.modelVersion,
     );
   } on ApiException {
     return const RecommendationsView(
       recommendations: [],
       offline: true,
       fetchedAt: null,
-      modelVersion: null,
     );
   }
 });
@@ -291,7 +288,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(20, 4, 20, 32),
-      children: [_HomeHero(bucket: bucket), const SizedBox(height: 20), child],
+      children: [
+        _HomeHero(bucket: bucket),
+        const SizedBox(height: 20),
+        child,
+      ],
     );
   }
 
@@ -314,11 +315,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(20, 4, 20, 32),
       children: [
-        _HomeHero(
-          bucket: bucket,
-          modelVersion: view.modelVersion,
-          trackCount: count,
-        ),
+        _HomeHero(bucket: bucket, trackCount: count),
         const SizedBox(height: 20),
         if (view.offline) ...[
           _OfflineBanner(fetchedAt: view.fetchedAt),
@@ -327,9 +324,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         if (view.recommendations.isEmpty)
           Padding(
             padding: const EdgeInsets.only(top: 56),
-            child: _EmptyState(
-              offline: view.offline,
-            ),
+            child: _EmptyState(offline: view.offline),
           )
         else ...[
           Row(
@@ -406,10 +401,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      'General picks',
-                      style: theme.textTheme.titleLarge,
-                    ),
+                    Text('General picks', style: theme.textTheme.titleLarge),
                     const SizedBox(height: 2),
                     Text(
                       'Taste picks not tied to the time of day.',
@@ -449,16 +441,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 }
 
-/// Gradient hero banner with the current time bucket and model version.
+/// Gradient hero banner with the current time bucket.
 class _HomeHero extends StatelessWidget {
-  const _HomeHero({
-    required this.bucket,
-    this.modelVersion,
-    this.trackCount = 0,
-  });
+  const _HomeHero({required this.bucket, this.trackCount = 0});
 
   final String bucket;
-  final String? modelVersion;
   final int trackCount;
 
   @override
@@ -520,11 +507,7 @@ class _HomeHero extends StatelessWidget {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Icon(
-                        Icons.schedule,
-                        size: 15,
-                        color: Colors.white,
-                      ),
+                      const Icon(Icons.schedule, size: 15, color: Colors.white),
                       const SizedBox(width: 6),
                       Text(
                         bucket,
@@ -550,8 +533,7 @@ class _HomeHero extends StatelessWidget {
                     color: Colors.white.withValues(alpha: 0.82),
                   ),
                 ),
-                if ((modelVersion != null && modelVersion!.isNotEmpty) ||
-                    trackCount > 0) ...[
+                if (trackCount > 0) ...[
                   const SizedBox(height: 14),
                   Row(
                     children: [
@@ -569,14 +551,6 @@ class _HomeHero extends StatelessWidget {
                           ),
                         ),
                       ],
-                      const Spacer(),
-                      if (modelVersion != null && modelVersion!.isNotEmpty)
-                        Text(
-                          'model $modelVersion',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: Colors.white70,
-                          ),
-                        ),
                     ],
                   ),
                 ],
@@ -614,9 +588,8 @@ class _OfflineBanner extends StatelessWidget {
           Expanded(
             child: Text(
               'Offline - showing cached recommendations$suffix',
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                color: const Color(0xFFF6DFAF),
-              ),
+              style: Theme.of(context).textTheme.bodyMedium
+                  ?.copyWith(color: const Color(0xFFF6DFAF)),
             ),
           ),
         ],
@@ -643,17 +616,10 @@ class _EmptyState extends StatelessWidget {
               shape: BoxShape.circle,
               gradient: AppPalette.brandGradient,
             ),
-            child: const Icon(
-              Icons.music_off,
-              size: 38,
-              color: Colors.white,
-            ),
+            child: const Icon(Icons.music_off, size: 38, color: Colors.white),
           ),
           const SizedBox(height: 18),
-          Text(
-            'Nothing queued yet',
-            style: theme.textTheme.titleMedium,
-          ),
+          Text('Nothing queued yet', style: theme.textTheme.titleMedium),
           const SizedBox(height: 6),
           Text(
             offline
@@ -695,7 +661,10 @@ class _ErrorCard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 16),
-          Text('Could not load recommendations', style: theme.textTheme.titleMedium),
+          Text(
+            'Could not load recommendations',
+            style: theme.textTheme.titleMedium,
+          ),
           const SizedBox(height: 6),
           Text(
             message,

@@ -46,45 +46,45 @@ Random seed: 42. Sample target: 100 strict Deezer matches.
 Genre distribution of the analyzed sample:
 
 | Genre | Tracks |
-|---|---:|
-| edm | 13 |
-| latin | 15 |
-| pop | 18 |
-| r&b | 15 |
-| rap | 24 |
-| rock | 15 |
+| ----- | -----: |
+| edm   |     13 |
+| latin |     15 |
+| pop   |     18 |
+| r&b   |     15 |
+| rap   |     24 |
+| rock  |     15 |
 
 ## First 50 (variant selection)
 
-| Variant | Definition | Seeds | Overlap@20 (tracks / share) | Same-genre share (preview top 20) | Same-genre share (true top 20) | Random overlap@20 | Random same-genre share |
-|---|---|---:|---|---:|---:|---:|---:|
-| V1 | All 9 features, equal weights | 50 | 0.40 / 20 (2.00%) | 35.00% | 39.50% | 0.08% | 16.98% |
-| V2 | 6 features, equal weights | 50 | 0.48 / 20 (2.40%) | 31.00% | 34.40% | 0.08% | 16.98% |
-| V3 | 6 features, weighted (1.0 reliable / 0.5 medium) | 50 | 0.42 / 20 (2.10%) | 31.00% | 34.70% | 0.08% | 16.98% |
-| V4 | V3 + soft genre +0.10 | 50 | 1.16 / 20 (5.80%) | 98.90% | 99.30% | 0.08% | 16.98% |
+| Variant | Definition                                       | Seeds | Overlap@20 (tracks / share) | Same-genre share (preview top 20) | Same-genre share (true top 20) | Random overlap@20 | Random same-genre share |
+| ------- | ------------------------------------------------ | ----: | --------------------------- | --------------------------------: | -----------------------------: | ----------------: | ----------------------: |
+| V1      | All 9 features, equal weights                    |    50 | 0.40 / 20 (2.00%)           |                            35.00% |                         39.50% |             0.08% |                  16.98% |
+| V2      | 6 features, equal weights                        |    50 | 0.48 / 20 (2.40%)           |                            31.00% |                         34.40% |             0.08% |                  16.98% |
+| V3      | 6 features, weighted (1.0 reliable / 0.5 medium) |    50 | 0.42 / 20 (2.10%)           |                            31.00% |                         34.70% |             0.08% |                  16.98% |
+| V4      | V3 + soft genre +0.10                            |    50 | 1.16 / 20 (5.80%)           |                            98.90% |                         99.30% |             0.08% |                  16.98% |
 
 Selection rule: highest first-half overlap@20, tie-break same-genre share.
 **Selected variant: V4** (V3 + soft genre +0.10).
 
 ## Other 50 (confirmation)
 
-| Variant | Definition | Seeds | Overlap@20 (tracks / share) | Same-genre share (preview top 20) | Same-genre share (true top 20) | Random overlap@20 | Random same-genre share |
-|---|---|---:|---|---:|---:|---:|---:|
-| V1 | All 9 features, equal weights | 50 | 0.64 / 20 (3.20%) | 29.70% | 33.40% | 0.08% | 16.91% |
-| V2 | 6 features, equal weights | 50 | 0.44 / 20 (2.20%) | 28.60% | 30.00% | 0.08% | 16.91% |
-| V3 | 6 features, weighted (1.0 reliable / 0.5 medium) | 50 | 0.40 / 20 (2.00%) | 28.60% | 29.00% | 0.08% | 16.91% |
-| V4 | V3 + soft genre +0.10 | 50 | 1.72 / 20 (8.60%) | 98.80% | 97.80% | 0.08% | 16.91% |
+| Variant | Definition                                       | Seeds | Overlap@20 (tracks / share) | Same-genre share (preview top 20) | Same-genre share (true top 20) | Random overlap@20 | Random same-genre share |
+| ------- | ------------------------------------------------ | ----: | --------------------------- | --------------------------------: | -----------------------------: | ----------------: | ----------------------: |
+| V1      | All 9 features, equal weights                    |    50 | 0.64 / 20 (3.20%)           |                            29.70% |                         33.40% |             0.08% |                  16.91% |
+| V2      | 6 features, equal weights                        |    50 | 0.44 / 20 (2.20%)           |                            28.60% |                         30.00% |             0.08% |                  16.91% |
+| V3      | 6 features, weighted (1.0 reliable / 0.5 medium) |    50 | 0.40 / 20 (2.00%)           |                            28.60% |                         29.00% |             0.08% |                  16.91% |
+| V4      | V3 + soft genre +0.10                            |    50 | 1.72 / 20 (8.60%)           |                            98.80% |                         97.80% |             0.08% |                  16.91% |
 
 Selected variant V4 on the confirmation half: mean overlap@20 1.72 / 20 (8.60%), same-genre share 98.80%; rank 1 of 4 by overlap@20. The first-half choice remains the top-overlap variant on the second half.
 
 ## Combined (descriptive only)
 
-| Variant | Definition | Seeds | Overlap@20 (tracks / share) | Same-genre share (preview top 20) | Same-genre share (true top 20) | Random overlap@20 | Random same-genre share |
-|---|---|---:|---|---:|---:|---:|---:|
-| V1 | All 9 features, equal weights | 100 | 0.52 / 20 (2.60%) | 32.35% | 36.45% | 0.08% | 16.94% |
-| V2 | 6 features, equal weights | 100 | 0.46 / 20 (2.30%) | 29.80% | 32.20% | 0.08% | 16.94% |
-| V3 | 6 features, weighted (1.0 reliable / 0.5 medium) | 100 | 0.41 / 20 (2.05%) | 29.80% | 31.85% | 0.08% | 16.94% |
-| V4 | V3 + soft genre +0.10 | 100 | 1.44 / 20 (7.20%) | 98.85% | 98.55% | 0.08% | 16.94% |
+| Variant | Definition                                       | Seeds | Overlap@20 (tracks / share) | Same-genre share (preview top 20) | Same-genre share (true top 20) | Random overlap@20 | Random same-genre share |
+| ------- | ------------------------------------------------ | ----: | --------------------------- | --------------------------------: | -----------------------------: | ----------------: | ----------------------: |
+| V1      | All 9 features, equal weights                    |   100 | 0.52 / 20 (2.60%)           |                            32.35% |                         36.45% |             0.08% |                  16.94% |
+| V2      | 6 features, equal weights                        |   100 | 0.46 / 20 (2.30%)           |                            29.80% |                         32.20% |             0.08% |                  16.94% |
+| V3      | 6 features, weighted (1.0 reliable / 0.5 medium) |   100 | 0.41 / 20 (2.05%)           |                            29.80% |                         31.85% |             0.08% |                  16.94% |
+| V4      | V3 + soft genre +0.10                            |   100 | 1.44 / 20 (7.20%)           |                            98.85% |                         98.55% |             0.08% |                  16.94% |
 
 ## Caveats
 

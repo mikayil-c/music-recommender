@@ -138,7 +138,7 @@ def build_feature_matrix(
     genres: list[str],
     subgenres: list[str],
 ) -> tuple[np.ndarray, list[str], StandardScaler]:
-    """Build the raw feature matrix in the order defined by the project plan."""
+    """Build the raw feature matrix."""
     frame = tracks.copy()
     frame["log_duration"] = np.log1p(frame["duration_ms"].astype(np.float64))
 
@@ -200,7 +200,7 @@ def feature_statistics(matrix: np.ndarray, feature_names: list[str]) -> dict[str
 
 
 def assign_category_ids(tracks: pd.DataFrame, genres: list[str], subgenres: list[str]) -> pd.DataFrame:
-    """Attach stable integer ids for genres and subgenres."""
+    """Asign integer ids for genres and subgenres."""
     genre_ids = {genre: index for index, genre in enumerate(genres)}
     subgenre_ids = {subgenre: index for index, subgenre in enumerate(subgenres)}
     tracks = tracks.copy()
@@ -210,7 +210,7 @@ def assign_category_ids(tracks: pd.DataFrame, genres: list[str], subgenres: list
 
 
 def write_eda_reports(tracks: pd.DataFrame) -> None:
-    """Write EDA summary tables and plots used to sanity-check the catalog."""
+    """Write EDA summary tables and plots."""
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
     stats = tracks[EDA_FEATURES].describe().T[["min", "max", "mean", "std"]]
